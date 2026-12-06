@@ -192,7 +192,8 @@ class TvBoxRepositoryTest {
         val error = expectFailure<TvBoxPlaybackException> {
             repository.resolvePlayback(detail, line.id, line.episodes.single().id)
         }
-        assertTrue(error.message.orEmpty().contains("HTTP(S)"))
+        assertTrue(error.message.orEmpty().contains("片源返回：magnet"))
+        assertFalse(error.message.orEmpty().contains("xt=test"))
         assertEquals(2, server.requestCount)
     }
 

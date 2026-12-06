@@ -216,8 +216,10 @@ class TvBoxRepository(
         val rawUrl = resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url
         val parse = resolved?.optInt("parse", 0) ?: 0
         if (parse != 0) throw TvBoxPlaybackException("此线路需要网页嗅探，暂无法直接播放，请切换线路")
-        val url = rawUrl.toHttpUrlOrNull()
-            ?: throw TvBoxPlaybackException("剧集「${episode.name}」需要不支持的解析器，仅支持原始 HTTP(S) 播放地址")
+        val url = rawUrl.toHttpUrlOrNull() ?: run {
+            val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]{0,23}:").find(rawUrl)?.value?.removeSuffix(":") ?: "无协议"
+            throw TvBoxPlaybackException("剧集「${episode.name}」未解析成视频地址（${if (site.type == 3) "爬虫返回" else "片源返回"}：$scheme），请重试或切换线路")
+        }
         return MediaEntry(
             id = episode.id,
             title = if (line.episodes.size == 1) detail.movie.title else "${detail.movie.title} - ${episode.name}",

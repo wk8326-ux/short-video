@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
-from app.alist import AListClient
+import httpx
+
+from app.alist import AListClient, AListError
 from app.database import LibraryDatabase
 from app.direct_urls import DirectUrlCache
 from app.html_source import HtmlSourceClient
 from app.settings import Settings
-from app.tvbox import TVBoxClient
+from app.tvbox import (
+    CircuitBreaker,
+    TVBoxClient,
+    TVBoxError,
+    decode_config_payload,
+    parse_site,
+)
 
 
 @dataclass
@@ -92,6 +102,7 @@ class MediaSourceRegistry:
         self.database = database
         self.settings = settings
         self._runtimes: dict[str, SourceRuntime] = {}
+        self._breakers: dict[str, CircuitBreaker] = {}
 
     async def initialize(self) -> None:
         self.database.seed_media_sources(default_media_sources(self.settings))
@@ -117,6 +128,9 @@ class MediaSourceRegistry:
                 runtimes[source_id] = runtime
         for runtime in previous_runtimes.values():
             await self._retire_runtime(runtime)
+        active_ids = set(runtimes)
+        for stale_id in [sid for sid in self._breakers if sid not in active_ids]:
+            self._breakers.pop(stale_id, None)
 
     async def reload_source(self, source_id: str) -> None:
         """Rebuild one source without disturbing where it sits in the order.
@@ -181,6 +195,12 @@ class MediaSourceRegistry:
                 # .nfo files must never be indexed as an episode.
                 include_unknown_files=config["section"] == "movie",
             )
+        self._breakers[source_id] = CircuitBreaker(
+            state=str(config.get("circuit_state") or "CLOSED"),
+            fail_count=int(config.get("fail_count") or 0),
+            cooldown_until=config.get("cooldown_until"),
+            latency_ms=config.get("latency_ms"),
+        )
         return SourceRuntime(
             config=config,
             client=client,
@@ -228,6 +248,229 @@ class MediaSourceRegistry:
         """Return the label the user gave this source, for grouping in the UI."""
         runtime = self._runtimes.get(source_id)
         return str(runtime.config["name"]) if runtime else source_id
+
+    def get_circuit_breaker(self, source_id: str) -> CircuitBreaker:
+        breaker = self._breakers.get(source_id)
+        if breaker is None:
+            config = self.database.get_media_source(source_id) or {}
+            breaker = CircuitBreaker(
+                state=str(config.get("circuit_state") or "CLOSED"),
+                fail_count=int(config.get("fail_count") or 0),
+                cooldown_until=config.get("cooldown_until"),
+                latency_ms=config.get("latency_ms"),
+            )
+            self._breakers[source_id] = breaker
+        return breaker
+
+    def record_source_success(
+        self,
+        source_id: str,
+        latency_ms: int | None = None,
+    ) -> dict[str, Any]:
+        breaker = self.get_circuit_breaker(source_id)
+        snap = breaker.record_success(latency_ms=latency_ms)
+        self.database.update_source_health(
+            source_id,
+            latency_ms=snap["latency_ms"],
+            circuit_state=snap["circuit_state"],
+            fail_count=snap["fail_count"],
+            cooldown_until=snap["cooldown_until"],
+        )
+        runtime = self._runtimes.get(source_id)
+        if runtime is not None:
+            runtime.config.update(snap)
+        return snap
+
+    def record_source_failure(
+        self,
+        source_id: str,
+        *,
+        force_open: bool = False,
+    ) -> dict[str, Any]:
+        breaker = self.get_circuit_breaker(source_id)
+        snap = breaker.force_open() if force_open else breaker.record_failure()
+        self.database.update_source_health(
+            source_id,
+            circuit_state=snap["circuit_state"],
+            fail_count=snap["fail_count"],
+            cooldown_until=snap["cooldown_until"],
+        )
+        runtime = self._runtimes.get(source_id)
+        if runtime is not None:
+            runtime.config.update(snap)
+        return snap
+
+    def top_level_ids(self, provider: str | None = None) -> tuple[str, ...]:
+        result: list[str] = []
+        for source_id, runtime in self._runtimes.items():
+            if runtime.config.get("parent_source_id"):
+                continue
+            if provider and str(runtime.config.get("provider") or "").lower() != provider.lower():
+                continue
+            result.append(source_id)
+        return tuple(result)
+
+    def alist_hosts(self) -> frozenset[str]:
+        hosts: set[str] = set()
+        for source in self.database.list_media_sources(include_disabled=True):
+            if str(source.get("provider") or "").lower() in {"alist", "openlist"}:
+                host = (urlsplit(str(source.get("base_url") or "")).hostname or "").lower()
+                if host:
+                    hosts.add(host)
+        return frozenset(hosts)
+
+    async def ping_source(self, source_id: str, *, timeout: float = 4.0) -> dict[str, Any]:
+        runtime = self.get(source_id)
+        self.retain(runtime)
+        started = time.perf_counter()
+        try:
+            provider = str(runtime.config.get("provider") or "alist").lower()
+            if provider == "tvbox" and isinstance(runtime.client, TVBoxClient):
+                probe = await runtime.client.probe(timeout=timeout)
+                latency_ms = int(probe["latency_ms"])
+            elif provider == "html":
+                async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as http_client:
+                    resp = await http_client.get(str(runtime.config["base_url"]))
+                    resp.raise_for_status()
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            elif isinstance(runtime.client, AListClient):
+                roots = list(runtime.config.get("root_paths") or [runtime.config["root_path"]])
+                await asyncio.wait_for(runtime.client.list_directory(roots[0] or "/"), timeout=timeout)
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            else:
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            snap = await asyncio.to_thread(self.record_source_success, source_id, latency_ms)
+            return {
+                "id": source_id,
+                "ok": True,
+                "latencyMs": snap["latency_ms"],
+                "circuitState": snap["circuit_state"],
+                "failCount": snap["fail_count"],
+                "error": None,
+            }
+        except Exception as exc:
+            snap = await asyncio.to_thread(self.record_source_failure, source_id)
+            return {
+                "id": source_id,
+                "ok": False,
+                "latencyMs": snap["latency_ms"],
+                "circuitState": snap["circuit_state"],
+                "failCount": snap["fail_count"],
+                "error": str(exc),
+            }
+        finally:
+            self.release(runtime)
+
+    async def ping_all_sources(self, *, timeout: float = 4.0) -> list[dict[str, Any]]:
+        target_ids = self.top_level_ids()
+        if not target_ids:
+            return []
+        results = await asyncio.gather(
+            *(self.ping_source(source_id, timeout=timeout) for source_id in target_ids)
+        )
+        return list(results)
+
+    async def preflight_source(
+        self,
+        *,
+        provider: str,
+        base_url: str,
+        root_path: str = "/",
+        token: str = "",
+        username: str = "",
+        password: str = "",
+        anonymous: bool = True,
+        timeout: float = 4.0,
+    ) -> dict[str, Any]:
+        """Validate connectivity and protocol before persisting a new/edited source."""
+        kind = (provider or "alist").strip().lower()
+        started = time.perf_counter()
+        raw = (base_url or "").strip().rstrip("/")
+        if kind == "tvbox":
+            if not raw:
+                return {"ok": False, "status_code": 422, "latency_ms": 0, "protocol": "TVBox", "detail": "请填写 TVBox 订阅或 CMS 接口地址"}
+            parsed = urlsplit(raw)
+            client: TVBoxClient | None = None
+            try:
+                if parsed.scheme in {"http", "https"} and parsed.netloc:
+                    client = TVBoxClient(self.settings, config_url=raw)
+                else:
+                    config = decode_config_payload(raw)
+                    parse_site(config)
+                    client = TVBoxClient(self.settings, config_json=config)
+                probe = await client.probe(timeout=timeout)
+                return probe
+            except (TVBoxError, ValueError, httpx.HTTPError) as exc:
+                return {
+                    "ok": False,
+                    "status_code": 502,
+                    "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+                    "protocol": "TVBox",
+                    "detail": f"预检失败：{exc}",
+                }
+            finally:
+                if client is not None:
+                    await client.close()
+
+        parsed = urlsplit(raw)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return {"ok": False, "status_code": 422, "latency_ms": 0, "protocol": kind.upper(), "detail": "预检失败：请输入有效的 http(s):// 地址"}
+
+        if kind == "html":
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as http_client:
+                    resp = await http_client.get(raw)
+                    resp.raise_for_status()
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                return {
+                    "ok": True,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "protocol": "HTML",
+                    "detail": f"预检通过 · HTTP {resp.status_code} · 延迟 {latency_ms}ms",
+                }
+            except httpx.HTTPError as exc:
+                return {
+                    "ok": False,
+                    "status_code": 502,
+                    "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+                    "protocol": "HTML",
+                    "detail": f"预检失败：{exc}",
+                }
+
+        alist_client = AListClient(
+            self.settings,
+            base_url=raw,
+            media_path=root_path or "/",
+            anonymous=anonymous and not bool(token or username),
+            token=token,
+            username=username,
+            password=password,
+        )
+        try:
+            items = await asyncio.wait_for(
+                alist_client.list_directory(root_path or "/"),
+                timeout=timeout,
+            )
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            proto = "OpenList · 302 直链" if kind == "openlist" else "AList · 302 直链"
+            return {
+                "ok": True,
+                "status_code": 200,
+                "latency_ms": latency_ms,
+                "protocol": proto,
+                "detail": f"预检通过 · HTTP 200 · 延迟 {latency_ms}ms · 目录 {len(items)} 项",
+            }
+        except (AListError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+            return {
+                "ok": False,
+                "status_code": 502,
+                "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+                "protocol": "AList",
+                "detail": f"预检失败：{exc}",
+            }
+        finally:
+            await alist_client.close()
 
     async def close(self) -> None:
         for source_id in list(self._runtimes):

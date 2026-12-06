@@ -15,7 +15,7 @@ from PIL import Image, ImageChops, ImageStat
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--adb', default='C:/platform-tools/adb.exe')
-parser.add_argument('--kind', choices=['jar', 'js', 'js-proxy', 'jar-proxy', 'js-sniff', 'global-js', 'drpy'], required=True)
+parser.add_argument('--kind', choices=['jar', 'js', 'js-proxy', 'jar-proxy', 'jar-static-proxy', 'js-sniff', 'global-js', 'drpy'], required=True)
 parser.add_argument('--base', default='http://127.0.0.1:28765')
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
@@ -68,7 +68,7 @@ config_url=args.base+'/'+args.kind+'-config.json'
 adb('shell','input','text',config_url)
 adb('shell','input','keyevent','KEYCODE_BACK')
 click(text('添加片源'))
-source='JAR test' if args.kind.startswith('jar') else 'drpy2 test' if args.kind=='drpy' else 'JS test'
+source='JAR static proxy test' if args.kind=='jar-static-proxy' else 'JAR test' if args.kind.startswith('jar') else 'drpy2 test' if args.kind=='drpy' else 'JS test'
 wait_node(lambda node: node.get('class')!='android.widget.EditText' and config_url in node.get('text',''),timeout=40)
 click(text('电影'))
 # Open the current source selector by its accessibility label.

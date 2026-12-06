@@ -33,7 +33,7 @@ import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.logging.AppLogStore
 
-internal object AppUpdateWork {
+object AppUpdateWork {
     const val KEY_DOWNLOADED_BYTES = "downloaded_bytes"
     const val KEY_TOTAL_BYTES = "total_bytes"
     const val KEY_APK_PATH = "apk_path"

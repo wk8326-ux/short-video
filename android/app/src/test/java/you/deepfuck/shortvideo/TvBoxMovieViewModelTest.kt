@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -29,6 +31,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.data.TvBoxRepository
+import you.deepfuck.shortvideo.data.TvBoxSpiderTransport
+import you.deepfuck.shortvideo.data.TvBoxSite
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -163,6 +167,135 @@ class TvBoxMovieViewModelTest {
 
         assertEquals(2, detailRequests.get())
         assertEquals(episodeId, model.state.value.catalog.nowPlaying!!.id)
+    }
+
+    @Test
+    fun resolvingIsVisibleAndRepeatedPlayDoesNotQueueDuplicateRequests() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        installSpider { _, _ ->
+            attempts.incrementAndGet()
+            started.countDown()
+            release.await(6, TimeUnit.SECONDS)
+            JSONObject().put("parse", 0).put("url", "https://video.test/movie.m3u8")
+        }
+        val model = openSpiderMovie()
+        try {
+            model.play()
+            assertTrue(model.state.value.playbackResolving)
+            awaitState("resolver started") { started.count == 0L }
+            repeat(3) { model.play() }
+            assertEquals(1, attempts.get())
+            release.countDown()
+            awaitState("playback started") { it.playing && !it.playbackResolving }
+        } finally { release.countDown() }
+    }
+
+    @Test
+    fun externalResolverCancellationShowsAnErrorAndAllowsRetry() {
+        val attempts = AtomicInteger()
+        installSpider { _, _ ->
+            if (attempts.incrementAndGet() == 1) throw java.util.concurrent.CancellationException("Plugin cancelled")
+            JSONObject().put("parse", 0).put("url", "https://video.test/movie.m3u8")
+        }
+        val model = openSpiderMovie()
+        model.play()
+        awaitState("visible resolver cancellation") { !it.playbackResolving && it.catalog.movieError != null }
+        assertTrue(model.state.value.catalog.movieError!!.contains("解析已中断"))
+        assertFalse(model.state.value.playing)
+        model.retryPlayback()
+        awaitState("successful retry") { it.playing && !it.playbackResolving }
+        assertNull(model.state.value.catalog.movieError)
+    }
+
+    @Test
+    fun retryAfterNewLineEpisodeFailsTargetsTheRequestedEpisodeInsteadOfTheActiveOne() {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val newEpisodeAttempts = AtomicInteger()
+        installSpider(
+            playFrom = "Line A\$\$\$Line B",
+            playUrl = "A\$token-a\$\$\$Other\$token-other#B\$token-b",
+        ) { flag, id ->
+            requests += flag to id
+            if (flag == "Line B" && id == "token-b" && newEpisodeAttempts.incrementAndGet() == 1) {
+                throw IOException("B resolution failed")
+            }
+            JSONObject().put("parse", 0).put("url", "https://video.test/$id.m3u8")
+        }
+        val model = openSpiderMovie()
+        val lines = model.state.value.detail!!.playLines
+        val oldEpisode = lines[0].episodes.single()
+        val newEpisode = lines[1].episodes[1]
+
+        model.play()
+        awaitState("old episode A active") { it.playing && !it.playbackResolving && it.catalog.nowPlaying?.id == oldEpisode.id }
+
+        model.selectLine(1)
+        model.playEpisode(1)
+        awaitState("new episode B resolution fails") { !it.playbackResolving && it.catalog.movieError != null }
+        assertTrue("A must still be active when B fails to resolve", model.state.value.playing)
+        assertEquals(oldEpisode.id, model.state.value.catalog.nowPlaying?.id)
+        assertTrue(model.state.value.catalog.movieError!!.contains("B resolution failed"))
+
+        model.retryPlayback()
+        awaitState("retry resolution settles") { !it.playbackResolving }
+
+        assertEquals(listOf("Line A" to "token-a", "Line B" to "token-b", "Line B" to "token-b"), requests.toList())
+        assertEquals(2, newEpisodeAttempts.get())
+        assertEquals(newEpisode.id, model.state.value.catalog.nowPlaying?.id)
+        assertEquals(1, model.state.value.selectedLine)
+        assertEquals(1, model.state.value.selectedEpisode)
+        assertTrue(model.state.value.playing)
+        assertNull(model.state.value.catalog.movieError)
+    }
+
+    @Test
+    fun closingDetailInterruptsTheResolverWithoutShowingAnError() {
+        val started = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        installSpider { _, _ ->
+            started.countDown()
+            try { CountDownLatch(1).await(6, TimeUnit.SECONDS) }
+            catch (error: InterruptedException) { interrupted.countDown(); throw error }
+            JSONObject().put("parse", 0).put("url", "https://video.test/movie.m3u8")
+        }
+        val model = openSpiderMovie()
+        model.play()
+        awaitState("resolver started") { started.count == 0L }
+        model.closeDetail()
+        awaitState("resolver interrupted") { interrupted.count == 0L }
+        assertFalse(model.state.value.playbackResolving)
+        assertFalse(model.state.value.playing)
+        assertNull(model.state.value.catalog.movieError)
+    }
+
+    private fun installSpider(
+        playFrom: String = "Line 1",
+        playUrl: String = "Episode\$opaque-token",
+        player: (String, String) -> JSONObject,
+    ) {
+        val transport = object : TvBoxSpiderTransport {
+            override fun request(site: TvBoxSite, params: Map<String, String>): String =
+                JSONObject().put("class", JSONArray().put(JSONObject().put("type_id", "films").put("type_name", "Films")))
+                    .put("total", 1).put("page", 1).put("pagecount", 1)
+                    .put("list", JSONArray().put(JSONObject().put("vod_id", "movie").put("vod_name", "Movie")
+                        .put("vod_play_from", playFrom).put("vod_play_url", playUrl))).toString()
+            override fun player(site: TvBoxSite, flag: String, id: String) = player(flag, id)
+            override fun cancel() { }
+            override fun close() { }
+        }
+        repository = TvBoxRepository(context, spiders = transport)
+        repository.sites().forEach { repository.removeSource(it.id) }
+        repository.importConfig("""{"sites":[{"key":"spider","type":3,"api":"https://script.test/spider.js"}]}""")
+    }
+
+    private fun openSpiderMovie(): TvBoxMovieViewModel {
+        val model = createViewModel()
+        awaitState("spider catalog") { !it.refreshing && it.catalog.movieGroups.any { group -> group.items.isNotEmpty() } }
+        model.selectMovie(model.state.value.catalog.movieGroups.first().items.first())
+        awaitState("spider detail") { it.detail != null }
+        return model
     }
 
     private fun installConfig(vararg sources: String) {

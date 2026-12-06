@@ -372,6 +372,44 @@ class PlaybackPreferences(context: Context) {
         sessionCookie = null
     }
 
+    var dualTrackTheme: String
+        get() = preferences.getString(KEY_DUAL_TRACK_THEME, "dark") ?: "dark"
+        set(value) = preferences.edit().putString(KEY_DUAL_TRACK_THEME, value).apply()
+
+    var dualTrackAspect: String
+        get() = preferences.getString(KEY_DUAL_TRACK_ASPECT, "FIT") ?: "FIT"
+        set(value) = preferences.edit().putString(KEY_DUAL_TRACK_ASPECT, value).apply()
+
+    fun dualTrackSelectedRoute(itemId: String): String? =
+        if (itemId.isBlank()) null
+        else preferences.getString("$KEY_DUAL_TRACK_ROUTE:$itemId", null)?.takeIf { it.isNotBlank() }
+
+    fun saveDualTrackSelectedRoute(itemId: String, routeId: String) {
+        if (itemId.isBlank() || routeId.isBlank()) return
+        preferences.edit().putString("$KEY_DUAL_TRACK_ROUTE:$itemId", routeId).apply()
+    }
+
+    fun dualTrackRecentSearches(): List<String> = runCatching {
+        val array = JSONArray(preferences.getString(KEY_DUAL_TRACK_SEARCH_HISTORY, "[]"))
+        buildList {
+            for (index in 0 until array.length()) {
+                array.optString(index).trim().takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }.distinct().take(12)
+    }.getOrDefault(emptyList())
+
+    fun rememberDualTrackSearch(query: String): List<String> {
+        val normalized = query.trim()
+        if (normalized.isEmpty()) return dualTrackRecentSearches()
+        val updated = (listOf(normalized) + dualTrackRecentSearches().filterNot { it == normalized }).take(12)
+        preferences.edit().putString(KEY_DUAL_TRACK_SEARCH_HISTORY, JSONArray(updated).toString()).apply()
+        return updated
+    }
+
+    fun clearDualTrackSearches() {
+        preferences.edit().remove(KEY_DUAL_TRACK_SEARCH_HISTORY).apply()
+    }
+
     private fun feedKey(surface: MediaSurface, mode: FeedMode) =
         "feed_${surface.name}_${mode.name}"
 
@@ -416,6 +454,10 @@ class PlaybackPreferences(context: Context) {
         const val KEY_RECENT = "recent"
         const val KEY_SEARCH_HISTORY = "search_history"
         const val KEY_POSITIONS = "positions"
+        const val KEY_DUAL_TRACK_THEME = "dual_track_theme"
+        const val KEY_DUAL_TRACK_ASPECT = "dual_track_aspect"
+        const val KEY_DUAL_TRACK_ROUTE = "dual_track_route"
+        const val KEY_DUAL_TRACK_SEARCH_HISTORY = "dual_track_search_history"
         const val FEED_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1_000
         const val FEED_CACHE_ITEM_LIMIT = 180
         const val SEARCH_HISTORY_LIMIT = 10

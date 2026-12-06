@@ -288,8 +288,12 @@ internal fun TvBoxApp(
             onPip = { onPipRequested?.invoke() },
             onListPosition = { positions["wall:$sourceKey"] = it },
             standalone = true,
+            playResolving = state.playbackResolving,
             playEnabled = detail?.playLines?.any { it.episodes.isNotEmpty() } == true,
             detailExtras = {
+                if (detail != null && catalog.movieError != null && !state.playbackResolving) {
+                    TextButton(onClick = viewModel::retryPlayback) { Text("重试播放") }
+                }
                 if (detail == null && !catalog.movieDetailLoading && catalog.movieError != null) {
                     TextButton(onClick = { catalog.selectedMovie?.let(viewModel::selectMovie) }) {
                         Icon(Icons.Outlined.Refresh, contentDescription = null)

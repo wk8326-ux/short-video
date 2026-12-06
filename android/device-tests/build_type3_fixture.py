@@ -21,8 +21,10 @@ with tempfile.TemporaryDirectory(prefix='tvbox-plugin-') as temp:
     abi.mkdir(); classes.mkdir()
     subprocess.run([javac,'-source','8','-target','8','-cp',os.pathsep.join([str(android),str(okhttp)]),
         '-d',str(abi),str(root/'android/app/src/main/java/com/github/catvod/crawler/Spider.java')],check=True)
+    sources = [Path(__file__).parent/'fixtures'/name
+        for name in ('Fixture.java', 'StaticFixture.java', 'Proxy.java')]
     subprocess.run([javac,'-source','8','-target','8','-cp',os.pathsep.join([str(android),str(abi)]),
-        '-d',str(classes),str(Path(__file__).parent/'fixtures/Fixture.java')],check=True)
+        '-d',str(classes),*[str(path) for path in sources]],check=True)
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True,exist_ok=True)
     d8 = sdk/'build-tools/35.0.0'/('d8.bat' if os.name=='nt' else 'd8')

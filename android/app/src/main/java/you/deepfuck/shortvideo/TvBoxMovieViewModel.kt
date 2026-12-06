@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -36,6 +37,7 @@ import you.deepfuck.shortvideo.data.TvBoxRepository
 import you.deepfuck.shortvideo.data.TvBoxSettings
 import you.deepfuck.shortvideo.data.TvBoxSite
 import you.deepfuck.shortvideo.media.PlaybackEngineProvider
+import you.deepfuck.shortvideo.logging.AppLogStore
 
 internal data class TvBoxUiState(
     val catalog: AppUiState = AppUiState(authentication = AuthenticationState.SIGNED_IN, surface = MediaSurface.MOVIE),
@@ -54,6 +56,7 @@ internal data class TvBoxUiState(
     val selectedLine: Int = 0,
     val selectedEpisode: Int = 0,
     val playing: Boolean = false,
+    val playbackResolving: Boolean = false,
     val searchQuery: String = "",
     val searchItems: List<MovieItem> = emptyList(),
     val searchLoading: Boolean = false,
@@ -80,6 +83,7 @@ class TvBoxMovieViewModel internal constructor(
     private var detailJob: Job? = null
     private var searchJob: Job? = null
     private var playJob: Job? = null
+    private var playGeneration = 0L
     private var sourceGeneration = 0L
     private var categoryGeneration = 0L
     private var detailGeneration = 0L
@@ -87,6 +91,7 @@ class TvBoxMovieViewModel internal constructor(
     private var nextCategoryPage: Int? = null
     private val localMutation = Mutex()
     private var activePlayback: PlaybackContext? = null
+    private var requestedPlayback: PlaybackContext? = null
     private var initialized = false
 
     private data class PlaybackContext(val movie: MovieItem, val lineId: String, val episodeId: Long)
@@ -117,11 +122,15 @@ class TvBoxMovieViewModel internal constructor(
 
     fun activate() {
         playback.setOnPlaybackEndedListener { event ->
-            if (activePlayback?.episodeId == event.mediaId && mutableState.value.playing) {
+            if (activePlayback?.episodeId == event.mediaId && mutableState.value.playing &&
+                !mutableState.value.playbackResolving && requestedPlayback == activePlayback) {
+                val generation = playGeneration
                 viewModelScope.launch {
                     saveCurrentPosition()?.join()
                     val current = mutableState.value
                     val active = activePlayback ?: return@launch
+                    if (generation != playGeneration || !current.playing || current.playbackResolving ||
+                        requestedPlayback != active || active.episodeId != event.mediaId) return@launch
                     val lines = current.detail?.playLines.orEmpty()
                     val lineIndex = lines.indexOfFirst { it.id == active.lineId }
                     val line = lines.getOrNull(lineIndex) ?: return@launch
@@ -315,7 +324,12 @@ class TvBoxMovieViewModel internal constructor(
 
     fun selectLine(index: Int) {
         if (mutableState.value.detail?.playLines?.getOrNull(index) == null) return
-        mutableState.update { it.copy(selectedLine = index, selectedEpisode = 0) }
+        if (index == mutableState.value.selectedLine) return
+        playGeneration += 1
+        playJob?.cancel()
+        requestedPlayback = null
+        mutableState.update { it.copy(selectedLine = index, selectedEpisode = 0, playbackResolving = false,
+            catalog = it.catalog.copy(movieError = null)) }
     }
 
     fun play() = playEpisode(mutableState.value.selectedEpisode)
@@ -323,7 +337,7 @@ class TvBoxMovieViewModel internal constructor(
     fun retryPlayback() {
         val current = mutableState.value
         val lines = current.detail?.playLines ?: return
-        val active = activePlayback
+        val active = requestedPlayback
         val lineIndex = lines.indexOfFirst { it.id == active?.lineId }
             .takeIf { it >= 0 } ?: current.selectedLine
         val line = lines.getOrNull(lineIndex) ?: return
@@ -340,9 +354,14 @@ class TvBoxMovieViewModel internal constructor(
         val detail = current.detail ?: return
         val line = detail.playLines.getOrNull(current.selectedLine) ?: return
         val episode = line.episodes.getOrNull(index) ?: return
+        if (current.playbackResolving && current.selectedEpisode == index) return
         val generation = detailGeneration
+        val request = ++playGeneration
+        requestedPlayback = PlaybackContext(detail.movie, line.id, episode.id)
         val progressWrite = saveCurrentPosition()
         playJob?.cancel()
+        mutableState.update { it.copy(playbackResolving = true, selectedEpisode = index,
+            catalog = it.catalog.copy(movieError = null)) }
         playJob = viewModelScope.launch {
             try {
                 progressWrite?.join()
@@ -352,26 +371,35 @@ class TvBoxMovieViewModel internal constructor(
                 val refreshedEpisode = playableDetail.playLines.getOrNull(refreshedLine)?.episodes
                     ?.indexOfFirst { it.id == episode.id } ?: -1
                 if (refreshedLine < 0 || refreshedEpisode < 0) throw IOException("当前剧集已变更，请返回详情重新选择")
-                val entry = io { repository.resolvePlayback(playableDetail, line.id, episode.id) }
+                val entry = runInterruptible(Dispatchers.IO) { repository.resolvePlayback(playableDetail, line.id, episode.id) }
                 val saved = io { repository.progress(playableDetail.movie) }
-                if (generation != detailGeneration) return@launch
+                if (generation != detailGeneration || request != playGeneration) return@launch
                 val resume = saved?.takeIf { it.episodeId == episode.id && it.lineId == line.id }
                     ?.takeUnless { it.durationMs > 0 && it.positionMs >= it.durationMs - 3_000 }?.positionMs ?: 0L
                 activate()
                 if (!playback.play(entry, resume)) throw IOException("无法启动播放器")
                 activePlayback = PlaybackContext(playableDetail.movie, line.id, episode.id)
-                mutableState.update { it.copy(playing = true, detail = playableDetail,
+                requestedPlayback = activePlayback
+                mutableState.update { it.copy(playing = true, playbackResolving = false, detail = playableDetail,
                     selectedLine = refreshedLine, selectedEpisode = refreshedEpisode,
                     catalog = it.catalog.copy(nowPlaying = entry, movieError = null)) }
                 io { repository.recordRecent(playableDetail.movie) }
             } catch (error: Exception) {
-                rethrowCancellation(error)
-                if (generation == detailGeneration) mutableState.update { it.copy(catalog = it.catalog.copy(movieError = message(error))) }
+                if (!isActive) throw error
+                val failure = if (error is CancellationException) IOException("片源解析已中断，请重试或切换线路", error) else error
+                AppLogStore.get(getApplication()).warning("tvbox_playback_resolve", "source=${detail.sourceId} movie=${detail.movie.id}", failure)
+                if (generation == detailGeneration && request == playGeneration)
+                    mutableState.update { it.copy(catalog = it.catalog.copy(movieError = message(failure))) }
+            } finally {
+                if (generation == detailGeneration && request == playGeneration)
+                    mutableState.update { it.copy(playbackResolving = false) }
             }
         }
     }
 
     fun stopPlayback() {
+        playGeneration += 1
+        requestedPlayback = null
         if (activePlayback != null) {
             val write = saveCurrentPosition()
             val sourceId = mutableState.value.catalog.selectedMovieSourceId
@@ -386,7 +414,7 @@ class TvBoxMovieViewModel internal constructor(
             }
         }
         playJob?.cancel()
-        mutableState.update { it.copy(playing = false, catalog = it.catalog.copy(nowPlaying = null)) }
+        mutableState.update { it.copy(playing = false, playbackResolving = false, catalog = it.catalog.copy(nowPlaying = null)) }
     }
 
     fun saveCurrentPosition(): Job? {

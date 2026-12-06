@@ -3,10 +3,10 @@ package you.deepfuck.shortvideo.update
 import java.io.File
 import java.security.MessageDigest
 
-internal fun isUpdateAvailable(currentVersionCode: Int, latestVersionCode: Int): Boolean =
+fun isUpdateAvailable(currentVersionCode: Int, latestVersionCode: Int): Boolean =
     latestVersionCode > currentVersionCode
 
-internal fun sha256Matches(file: File, expectedHex: String): Boolean {
+fun sha256Matches(file: File, expectedHex: String): Boolean {
     if (!SHA256_PATTERN.matches(expectedHex)) return false
     val expected = ByteArray(32) { index ->
         expectedHex.substring(index * 2, index * 2 + 2).toInt(16).toByte()

@@ -5,8 +5,6 @@ import dalvik.system.DexClassLoader
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
-import java.io.ByteArrayInputStream
-import java.io.InputStream
 import java.lang.reflect.InvocationTargetException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -138,11 +136,10 @@ internal class TvBoxSpiderRuntime(context: Context) : TvBoxSpiderTransport {
         val result = JSONObject(session.call("playerContent", flag, id, emptyList<String>()))
         val raw = result.optString("url")
         if (raw.isBlank()) throw TvBoxPlaybackException("爬虫没有返回播放地址")
-        var url = result.optString("playUrl").takeUnless { it == "null" }.orEmpty() + raw
-        val parsed = url.toHttpUrlOrNull()
-        if (parsed != null && parsed.host in setOf("127.0.0.1", "localhost") && parsed.encodedPath == "/proxy") {
-            url = session.proxyUrl + (parsed.encodedQuery?.let { "?$it" } ?: "")
-        }
+        val url = rewriteTvBoxProxyUrl(
+            result.optString("playUrl").takeUnless { it == "null" }.orEmpty() + raw,
+            session.proxyUrl,
+        )
         result.put("url", url)
         if (result.optInt("parse", 0) != 0) return sniffer.resolve(url, tvBoxHeaders(result.opt("header")))
         if (url.toHttpUrlOrNull()?.encodedPath?.substringAfterLast('.') !in setOf("m3u8", "mpd", "mp4", "mkv", "webm", "ts")) {
@@ -171,6 +168,7 @@ internal class TvBoxSpiderRuntime(context: Context) : TvBoxSpiderTransport {
         val instance = loader.loadClass(name).getDeclaredConstructor().newInstance()
         val type = instance.javaClass
         type.getMethod("init", Context::class.java, String::class.java).invoke(instance, context, site.ext)
+        val jarProxy = TvBoxJarProxy(instance, loader)
         return object : TvBoxSpider {
             override fun call(method: String, vararg args: Any): String {
                 val candidates = type.methods.filter { it.name == method && it.parameterCount == args.size }
@@ -185,15 +183,7 @@ internal class TvBoxSpiderRuntime(context: Context) : TvBoxSpiderTransport {
             }
             override fun cancel() { runCatching { type.getMethod("cancelByTag").invoke(instance) } }
             override fun close() { runCatching { type.getMethod("destroy").invoke(instance) } }
-            override fun proxy(params: Map<String, String>): TvBoxLocalProxy.Response {
-                val values = type.getMethod("proxyLocal", Map::class.java).invoke(instance, params) as? Array<*>
-                    ?: throw TvBoxProtocolException("JAR 未返回代理响应")
-                val body = values.getOrNull(2)
-                return TvBoxLocalProxy.Response((values[0] as Number).toInt(), values[1].toString(),
-                    when (body) { is InputStream -> body; is ByteArray -> ByteArrayInputStream(body)
-                        else -> ByteArrayInputStream(body?.toString().orEmpty().toByteArray()) },
-                    (values.getOrNull(3) as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() }.orEmpty())
-            }
+            override fun proxy(params: Map<String, String>): TvBoxLocalProxy.Response = jarProxy.proxy(params)
         }
     }
 

@@ -703,6 +703,7 @@ class LibraryDatabase:
             self._migrate_media_source_order(connection)
             self._migrate_tvbox_virtual_sources(connection)
             self._migrate_excluded_paths(connection)
+            self._migrate_source_health_columns(connection)
             self._backfill_asmr_author_directories(connection)
             connection.executescript(
                 """
@@ -786,6 +787,38 @@ class LibraryDatabase:
                 if name in movie_columns:
                     connection.execute(f"ALTER TABLE movies DROP COLUMN {name}")
             self._ensure_movie_order_indexes(connection)
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS favorites (
+                    item_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    poster_url TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '电影',
+                    year INTEGER,
+                    rating REAL NOT NULL DEFAULT 0,
+                    quality_tag TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_favorites_created
+                    ON favorites(created_at DESC);
+                CREATE TABLE IF NOT EXISTS watch_history (
+                    item_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    poster_url TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '电影',
+                    episode INTEGER NOT NULL DEFAULT 1,
+                    episodes_count INTEGER NOT NULL DEFAULT 1,
+                    position_sec REAL NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    route_id TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_watch_history_updated
+                    ON watch_history(updated_at DESC);
+                """
+            )
             connection.commit()
 
     def catalog_revision(self) -> int:
@@ -927,16 +960,9 @@ class LibraryDatabase:
         }
         rows = connection.execute(
             f"""
-            SELECT l.movie_id, e.id, e.type, e.name, l.position,
-                   COUNT(DISTINCT CASE
-                       WHEN linked_video.id IS NOT NULL THEN linked.movie_id
-                   END) AS movie_count
+            SELECT l.movie_id, e.id, e.type, e.name, l.position
             FROM movie_metadata_links l
             JOIN movie_metadata_entities e ON e.id = l.entity_id
-            LEFT JOIN movie_metadata_links linked ON linked.entity_id = e.id
-            LEFT JOIN movies linked_movie ON linked_movie.id = linked.movie_id
-            LEFT JOIN videos linked_video
-                ON linked_video.id = linked_movie.video_id AND linked_video.active = 1
             WHERE l.movie_id IN ({placeholders})
             GROUP BY l.movie_id, e.id, e.type, e.name, l.position
             ORDER BY l.movie_id,
@@ -947,6 +973,32 @@ class LibraryDatabase:
             """,
             ids,
         ).fetchall()
+
+        # Counting every movie linked to every entity in the page used to join
+        # the complete metadata graph before grouping it. On the production
+        # catalogue that can spill into the small container temp filesystem.
+        # First collect only the entity ids present on this page, then count
+        # active movies for that bounded set in a separate indexed query.
+        entity_ids = sorted({int(row["id"]) for row in rows})
+        counts: dict[int, int] = {}
+        if entity_ids:
+            entity_placeholders = ",".join("?" for _ in entity_ids)
+            count_rows = connection.execute(
+                f"""
+                SELECT l.entity_id, COUNT(DISTINCT l.movie_id) AS movie_count
+                FROM movie_metadata_links l
+                JOIN movies linked_movie ON linked_movie.id = l.movie_id
+                JOIN videos linked_video
+                    ON linked_video.id = linked_movie.video_id AND linked_video.active = 1
+                WHERE l.entity_id IN ({entity_placeholders})
+                GROUP BY l.entity_id
+                """,
+                entity_ids,
+            ).fetchall()
+            counts = {
+                int(row["entity_id"]): int(row["movie_count"] or 0)
+                for row in count_rows
+            }
         for row in rows:
             movie_id = int(row["movie_id"])
             grouped.setdefault(
@@ -957,7 +1009,7 @@ class LibraryDatabase:
                     "id": int(row["id"]),
                     "type": str(row["type"]),
                     "name": str(row["name"]),
-                    "movie_count": int(row["movie_count"] or 0),
+                    "movie_count": counts.get(int(row["id"]), 0),
                 }
             )
         return grouped
@@ -1208,6 +1260,26 @@ class LibraryDatabase:
             if columns and "excluded_paths" not in columns:
                 connection.execute(
                     f"ALTER TABLE {table} ADD COLUMN excluded_paths TEXT NOT NULL DEFAULT '[]'"
+                )
+        connection.commit()
+
+    @staticmethod
+    def _migrate_source_health_columns(connection: sqlite3.Connection) -> None:
+        """Add latency, circuit-breaker and quality columns to media_sources."""
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(media_sources)").fetchall()
+        }
+        for name, definition in (
+            ("latency_ms", "INTEGER"),
+            ("circuit_state", "TEXT NOT NULL DEFAULT 'CLOSED'"),
+            ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("cooldown_until", "REAL"),
+            ("quality", "TEXT NOT NULL DEFAULT '自动'"),
+        ):
+            if name not in columns:
+                connection.execute(
+                    f"ALTER TABLE media_sources ADD COLUMN {name} {definition}"
                 )
         connection.commit()
 
@@ -3987,14 +4059,16 @@ class LibraryDatabase:
                     id, name, provider, base_url, root_path, root_paths, excluded_paths, section,
                     scan_mode, anonymous, token, username, password, enabled,
                     sort_order, parent_source_id, virtual_category_id,
-                    virtual_category_name, virtual_category_type, config_json
+                    virtual_category_name, virtual_category_type, config_json,
+                    latency_ms, circuit_state, fail_count, cooldown_until, quality
                 )
                 VALUES(
                     :id, :name, :provider, :base_url, :root_path, :root_paths,
                     :excluded_paths, :section,
                     :scan_mode, :anonymous, :token, :username, :password, :enabled,
                     :sort_order, :parent_source_id, :virtual_category_id,
-                    :virtual_category_name, :virtual_category_type, :config_json
+                    :virtual_category_name, :virtual_category_type, :config_json,
+                    :latency_ms, :circuit_state, :fail_count, :cooldown_until, :quality
                 )
                 """,
                 record,
@@ -4020,6 +4094,11 @@ class LibraryDatabase:
             "virtual_category_id",
             "virtual_category_name",
             "virtual_category_type",
+            "quality",
+            "latency_ms",
+            "circuit_state",
+            "fail_count",
+            "cooldown_until",
         }
         updates = {key: value for key, value in values.items() if key in allowed}
         if not updates:
@@ -4510,6 +4589,19 @@ class LibraryDatabase:
             "virtual_category_name": str(source.get("virtual_category_name") or "") or None,
             "virtual_category_type": str(source.get("virtual_category_type") or "") or None,
             "config_json": source.get("config_json"),
+            "latency_ms": (
+                int(source["latency_ms"])
+                if source.get("latency_ms") is not None
+                else None
+            ),
+            "circuit_state": str(source.get("circuit_state") or "CLOSED"),
+            "fail_count": int(source.get("fail_count") or 0),
+            "cooldown_until": (
+                float(source["cooldown_until"])
+                if source.get("cooldown_until") is not None
+                else None
+            ),
+            "quality": str(source.get("quality") or "自动"),
         }
 
     @staticmethod
@@ -4535,6 +4627,19 @@ class LibraryDatabase:
         ):
             if key in source and not source[key]:
                 source[key] = None
+        source["latency_ms"] = (
+            int(source["latency_ms"])
+            if source.get("latency_ms") is not None
+            else None
+        )
+        source["circuit_state"] = str(source.get("circuit_state") or "CLOSED")
+        source["fail_count"] = int(source.get("fail_count") or 0)
+        source["cooldown_until"] = (
+            float(source["cooldown_until"])
+            if source.get("cooldown_until") is not None
+            else None
+        )
+        source["quality"] = str(source.get("quality") or "自动")
         if "videos" in source:
             source["videos"] = int(source["videos"] or 0)
             source["bytes"] = int(source["bytes"] or 0)
@@ -4981,6 +5086,313 @@ class LibraryDatabase:
                 params,
             ).fetchone()
         return int(row[0] or 0)
+
+    def update_source_health(
+        self,
+        source_id: str,
+        *,
+        latency_ms: int | None = None,
+        circuit_state: str | None = None,
+        fail_count: int | None = None,
+        cooldown_until: float | None = ...,  # type: ignore[assignment]
+    ) -> dict[str, Any] | None:
+        """Persist latency and circuit-breaker state without touching sort order."""
+        fields: list[str] = []
+        params: list[Any] = []
+        if latency_ms is not None:
+            fields.append("latency_ms = ?")
+            params.append(max(0, int(latency_ms)))
+        if circuit_state is not None:
+            fields.append("circuit_state = ?")
+            params.append(str(circuit_state))
+        if fail_count is not None:
+            fields.append("fail_count = ?")
+            params.append(max(0, int(fail_count)))
+        if cooldown_until is not ...:
+            fields.append("cooldown_until = ?")
+            params.append(float(cooldown_until) if cooldown_until is not None else None)
+        if not fields:
+            return self.get_media_source(source_id)
+        params.append(source_id)
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                f"UPDATE media_sources SET {', '.join(fields)} WHERE id = ?",
+                params,
+            )
+            connection.commit()
+        return self.get_media_source(source_id)
+
+    def list_v1_favorites(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT item_id, title, poster_url, category, year, rating,
+                       quality_tag, meta_json, created_at
+                FROM favorites
+                ORDER BY created_at DESC, item_id ASC
+                """
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            entry = dict(row)
+            try:
+                entry["meta"] = json.loads(str(entry.pop("meta_json") or "{}"))
+            except ValueError:
+                entry["meta"] = {}
+            items.append(entry)
+        return items
+
+    def v1_favorite_ids(self) -> set[str]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute("SELECT item_id FROM favorites").fetchall()
+        return {str(row["item_id"]) for row in rows}
+
+    def upsert_v1_favorite(self, item: dict[str, Any]) -> dict[str, Any]:
+        now = int(time.time())
+        meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        record = {
+            "item_id": str(item["item_id"]),
+            "title": str(item.get("title") or item["item_id"]),
+            "poster_url": str(item.get("poster_url") or ""),
+            "category": str(item.get("category") or "电影"),
+            "year": int(item["year"]) if item.get("year") else None,
+            "rating": float(item.get("rating") or 0.0),
+            "quality_tag": str(item.get("quality_tag") or ""),
+            "meta_json": json.dumps(meta, ensure_ascii=False),
+            "created_at": now,
+        }
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO favorites(
+                    item_id, title, poster_url, category, year, rating,
+                    quality_tag, meta_json, created_at
+                )
+                VALUES(
+                    :item_id, :title, :poster_url, :category, :year, :rating,
+                    :quality_tag, :meta_json, :created_at
+                )
+                ON CONFLICT(item_id) DO UPDATE SET
+                    title = excluded.title,
+                    poster_url = CASE
+                        WHEN excluded.poster_url != '' THEN excluded.poster_url
+                        ELSE favorites.poster_url
+                    END,
+                    category = excluded.category,
+                    year = COALESCE(excluded.year, favorites.year),
+                    rating = CASE WHEN excluded.rating > 0 THEN excluded.rating ELSE favorites.rating END,
+                    quality_tag = CASE
+                        WHEN excluded.quality_tag != '' THEN excluded.quality_tag
+                        ELSE favorites.quality_tag
+                    END,
+                    meta_json = excluded.meta_json
+                """,
+                record,
+            )
+            connection.commit()
+        return {**record, "meta": meta}
+
+    def delete_v1_favorite(self, item_id: str) -> bool:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM favorites WHERE item_id = ?",
+                (str(item_id),),
+            )
+            connection.commit()
+        return cursor.rowcount > 0
+
+    def list_v1_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 500))
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT item_id, title, poster_url, category, episode,
+                       episodes_count, position_sec, duration_sec, route_id,
+                       meta_json, updated_at
+                FROM watch_history
+                ORDER BY updated_at DESC, item_id ASC
+                LIMIT ?
+                """,
+                (bounded,),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            entry = dict(row)
+            try:
+                entry["meta"] = json.loads(str(entry.pop("meta_json") or "{}"))
+            except ValueError:
+                entry["meta"] = {}
+            items.append(entry)
+        return items
+
+    def upsert_v1_history(self, entry: dict[str, Any]) -> dict[str, Any]:
+        now = int(time.time())
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        record = {
+            "item_id": str(entry["item_id"]),
+            "title": str(entry.get("title") or entry["item_id"]),
+            "poster_url": str(entry.get("poster_url") or ""),
+            "category": str(entry.get("category") or "电影"),
+            "episode": max(1, int(entry.get("episode") or 1)),
+            "episodes_count": max(1, int(entry.get("episodes_count") or 1)),
+            "position_sec": max(0.0, float(entry.get("position_sec") or 0.0)),
+            "duration_sec": max(0.0, float(entry.get("duration_sec") or 0.0)),
+            "route_id": str(entry["route_id"]) if entry.get("route_id") else None,
+            "meta_json": json.dumps(meta, ensure_ascii=False),
+            "updated_at": now,
+        }
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO watch_history(
+                    item_id, title, poster_url, category, episode,
+                    episodes_count, position_sec, duration_sec, route_id,
+                    meta_json, updated_at
+                )
+                VALUES(
+                    :item_id, :title, :poster_url, :category, :episode,
+                    :episodes_count, :position_sec, :duration_sec, :route_id,
+                    :meta_json, :updated_at
+                )
+                ON CONFLICT(item_id) DO UPDATE SET
+                    title = excluded.title,
+                    poster_url = CASE
+                        WHEN excluded.poster_url != '' THEN excluded.poster_url
+                        ELSE watch_history.poster_url
+                    END,
+                    category = excluded.category,
+                    episode = excluded.episode,
+                    episodes_count = MAX(1, excluded.episodes_count),
+                    position_sec = excluded.position_sec,
+                    duration_sec = CASE
+                        WHEN excluded.duration_sec > 0 THEN excluded.duration_sec
+                        ELSE watch_history.duration_sec
+                    END,
+                    route_id = COALESCE(excluded.route_id, watch_history.route_id),
+                    meta_json = excluded.meta_json,
+                    updated_at = excluded.updated_at
+                """,
+                record,
+            )
+            connection.commit()
+        return {**record, "meta": meta}
+
+    def delete_v1_history(self, item_id: str) -> bool:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM watch_history WHERE item_id = ?",
+                (str(item_id),),
+            )
+            connection.commit()
+        return cursor.rowcount > 0
+
+    def clear_v1_history(self) -> int:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute("DELETE FROM watch_history")
+            connection.commit()
+        return int(cursor.rowcount)
+
+    def list_indexed_media_for_aggregation(
+        self,
+        *,
+        sources: Sequence[str],
+        query: str | None = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Read movies, dramas and standalone videos across enabled sources for dual-track aggregation."""
+        if not sources:
+            return []
+        per_bucket_limit = max(20, min(int(limit), 1000))
+        source_clause, source_params = self._sources_clause(sources)
+        like_term = f"%{self._escape_like(query.strip())}%" if query and query.strip() else None
+
+        movie_source_clause = source_clause.replace("source IN", "m.source IN")
+        movie_where = f"v.active = 1 AND v.hidden = 0 AND {movie_source_clause}"
+        movie_params: list[Any] = list(source_params)
+        if like_term:
+            movie_where += (
+                " AND (m.display_title LIKE ? ESCAPE '\\' "
+                "OR COALESCE(m.original_title, '') LIKE ? ESCAPE '\\' "
+                "OR v.name LIKE ? ESCAPE '\\')"
+            )
+            movie_params.extend([like_term, like_term, like_term])
+
+        drama_source_clause = source_clause.replace("source IN", "d.source IN")
+        drama_where = f"d.episode_count > 0 AND {drama_source_clause}"
+        drama_params: list[Any] = list(source_params)
+        if like_term:
+            drama_where += " AND (d.title LIKE ? ESCAPE '\\' OR COALESCE(d.tags, '') LIKE ? ESCAPE '\\')"
+            drama_params.extend([like_term, like_term])
+
+        video_source_clause = source_clause.replace("source IN", "v.source IN")
+        video_where = (
+            f"v.active = 1 AND v.hidden = 0 AND v.series_id IS NULL "
+            f"AND COALESCE(v.author, '') = '' AND {video_source_clause} "
+            f"AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.video_id = v.id)"
+        )
+        video_params: list[Any] = list(source_params)
+        if like_term:
+            video_where += " AND (COALESCE(v.display_title, '') LIKE ? ESCAPE '\\' OR v.name LIKE ? ESCAPE '\\')"
+            video_params.extend([like_term, like_term])
+
+        results: list[dict[str, Any]] = []
+        with self._lock, self._connect() as connection:
+            movie_rows = connection.execute(
+                f"""
+                SELECT m.id AS entity_id, m.video_id, m.source, m.display_title AS title,
+                       m.original_title, m.year, m.overview, m.poster_url, m.backdrop_url,
+                       m.rating, m.runtime_minutes, m.release_date,
+                       v.path, v.name, v.modified, v.thumb, v.duration_seconds, v.media_format
+                FROM movies m
+                JOIN videos v ON v.id = m.video_id
+                WHERE {movie_where}
+                ORDER BY (COALESCE(m.poster_url, '') != '') DESC, m.id DESC
+                LIMIT ?
+                """,
+                [*movie_params, per_bucket_limit],
+            ).fetchall()
+            for row in movie_rows:
+                item = dict(row)
+                item["kind"] = "movie"
+                item["episode_count"] = 1
+                results.append(item)
+
+            drama_rows = connection.execute(
+                f"""
+                SELECT d.id AS entity_id, d.source, d.title, d.category, d.poster_url,
+                       d.overview, d.tags, d.episode_count, d.folder, d.updated_at AS modified
+                FROM dramas d
+                WHERE {drama_where}
+                ORDER BY d.updated_at DESC, d.id DESC
+                LIMIT ?
+                """,
+                [*drama_params, per_bucket_limit],
+            ).fetchall()
+            for row in drama_rows:
+                item = dict(row)
+                item["kind"] = "drama"
+                results.append(item)
+
+            video_rows = connection.execute(
+                f"""
+                SELECT v.id AS video_id, v.source,
+                       COALESCE(NULLIF(TRIM(v.display_title), ''), v.name) AS title,
+                       v.original_title, v.year, v.poster_url, v.backdrop_url,
+                       v.path, v.name, v.modified, v.thumb, v.duration_seconds, v.media_format
+                FROM videos v
+                WHERE {video_where}
+                ORDER BY v.id DESC
+                LIMIT ?
+                """,
+                [*video_params, per_bucket_limit],
+            ).fetchall()
+            for row in video_rows:
+                item = dict(row)
+                item["kind"] = "video"
+                item["entity_id"] = str(item["video_id"])
+                item["episode_count"] = 1
+                results.append(item)
+        return results
 
     @staticmethod
     def _sources_clause(sources: Sequence[str]) -> tuple[str, list[str]]:

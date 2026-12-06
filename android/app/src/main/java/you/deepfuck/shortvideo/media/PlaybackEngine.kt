@@ -14,6 +14,8 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
@@ -44,6 +46,7 @@ import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.MediaEntry
 import you.deepfuck.shortvideo.data.MediaSurface
 import you.deepfuck.shortvideo.data.PlaybackPreferences
+import you.deepfuck.shortvideo.data.V1AudioTrack
 import you.deepfuck.shortvideo.logging.AppLogStore
 
 data class PlayerSnapshot(
@@ -58,6 +61,12 @@ data class PlayerSnapshot(
     val durationMs: Long = 0L,
     val bufferedMs: Long = 0L,
     val error: String? = null,
+    val playbackSpeed: Float = 1f,
+    val bufferedPercentage: Int = 0,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val isReady: Boolean = false,
+    val isEnded: Boolean = false,
 )
 
 data class PlaybackEndedEvent(
@@ -210,6 +219,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                         playbackIdentity.endedEvent()?.let { onPlaybackEnded?.invoke(it) }
                     }
                 }
+                override fun onTracksChanged(tracks: Tracks) = publish()
                 override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = publish()
@@ -307,6 +317,80 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             publish(error.javaClass.simpleName)
             logs.error("player_prepare_failed", "media=${entry.id}", error)
         }.isSuccess
+    }
+
+    fun playStream(
+        mediaKey: Long,
+        title: String,
+        url: String,
+        isHls: Boolean,
+        resumePositionMs: Long,
+        headers: Map<String, String> = emptyMap(),
+        autoPlay: Boolean = true,
+    ): Boolean {
+        val entry = MediaEntry(
+            id = mediaKey,
+            title = title,
+            size = 0L,
+            modified = null,
+            durationSeconds = null,
+            playUrl = url,
+            posterUrl = null,
+            format = if (isHls) "m3u8" else "mp4",
+            kind = "video",
+            requestHeaders = headers,
+        )
+        return play(entry = entry, resumePositionMs = resumePositionMs, autoPlay = autoPlay)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val bounded = speed.coerceIn(0.5f, 3.0f)
+        runCatching {
+            player.setPlaybackSpeed(bounded)
+            publish()
+        }.onFailure { logs.error("player_speed_failed", "speed=$bounded", it) }
+    }
+
+    fun audioTracks(): List<V1AudioTrack> = buildList {
+        val groups = player.currentTracks.groups
+        for (groupIndex in groups.indices) {
+            val group = groups[groupIndex]
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (trackIndex in 0 until group.length) {
+                val format = group.getTrackFormat(trackIndex)
+                val label = format.label?.takeIf { it.isNotBlank() }
+                    ?: format.language?.takeIf { it.isNotBlank() && it != "und" }
+                    ?: "音轨 ${size + 1}"
+                add(
+                    V1AudioTrack(
+                        groupIndex = groupIndex,
+                        trackIndex = trackIndex,
+                        label = label,
+                        language = format.language.orEmpty(),
+                        selected = group.isTrackSelected(trackIndex),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun selectAudioTrack(groupIndex: Int, trackIndex: Int) {
+        val groups = player.currentTracks.groups
+        val group = groups.getOrNull(groupIndex) ?: return
+        if (group.type != C.TRACK_TYPE_AUDIO || trackIndex !in 0 until group.length) return
+        runCatching {
+            val builder = player.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+            player.trackSelectionParameters = builder.build()
+            publish()
+        }.onFailure { logs.error("player_audio_track_failed", "group=$groupIndex track=$trackIndex", it) }
+    }
+
+    fun clearDiskCache() {
+        runCatching {
+            cache.keys.toList().forEach { key -> runCatching { cache.removeResource(key) } }
+        }
     }
 
     fun togglePlayback() {
@@ -554,6 +638,12 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             durationMs = duration,
             bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
             error = playbackError.error,
+            playbackSpeed = player.playbackParameters.speed,
+            bufferedPercentage = player.bufferedPercentage.coerceIn(0, 100),
+            videoWidth = player.videoSize.width,
+            videoHeight = player.videoSize.height,
+            isReady = player.playbackState == Player.STATE_READY,
+            isEnded = player.playbackState == Player.STATE_ENDED,
         )
     }
 

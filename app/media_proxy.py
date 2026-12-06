@@ -198,6 +198,9 @@ class MediaPlaybackProxy:
     def clear(self) -> None:
         self._entries.clear()
 
+    def _format_proxy_path(self, token: str) -> str:
+        return _proxy_path(token)
+
     def _prune(self) -> None:
         now = self._clock()
         expired = [
@@ -435,7 +438,7 @@ class MediaPlaybackProxy:
                     playlist_hint=is_hls_url(absolute),
                 )
                 rewritten_tokens[cache_key] = token
-            return _proxy_path(token)
+            return self._format_proxy_path(token)
 
         def replace_attribute(match: re.Match[str]) -> str:
             return (

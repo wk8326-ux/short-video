@@ -164,6 +164,7 @@ internal fun MovieScreen(
     onPip: () -> Unit,
     onListPosition: (ListPosition) -> Unit,
     standalone: Boolean = false,
+    playResolving: Boolean = false,
     detailExtras: @Composable (() -> Unit)? = null,
     onOpenSources: (() -> Unit)? = null,
     playEnabled: Boolean = true,
@@ -221,6 +222,7 @@ internal fun MovieScreen(
             onOpenMetadata = onOpenMetadata,
             onSelectRecommendation = onSelect,
             standalone = standalone,
+            playResolving = playResolving,
             detailExtras = detailExtras,
             playEnabled = playEnabled,
             sourceLabel = if (standalone) movie.source ?: state.movieSources.firstOrNull {
@@ -1480,6 +1482,7 @@ private fun MovieDetail(
     onOpenMetadata: (MovieMetadataEntity) -> Unit,
     onSelectRecommendation: (MovieItem) -> Unit,
     standalone: Boolean = false,
+    playResolving: Boolean = false,
     detailExtras: @Composable (() -> Unit)? = null,
     playEnabled: Boolean = true,
     sourceLabel: String? = null,
@@ -1586,7 +1589,7 @@ private fun MovieDetail(
                     ) {
                         Button(
                             onClick = onPlay,
-                            enabled = playEnabled && (!standalone || !detailLoading),
+                            enabled = playEnabled && !playResolving && (!standalone || !detailLoading),
                             modifier = Modifier.weight(1f).height(48.dp),
                             shape = ControlShape,
                             colors = ButtonDefaults.buttonColors(
@@ -1594,10 +1597,14 @@ private fun MovieDetail(
                                 contentColor = MaterialTheme.colorScheme.onPrimary,
                             ),
                         ) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                            if (playResolving) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else Icon(Icons.Filled.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (movie.resumePositionMs > 0L) {
+                                if (playResolving) {
+                                    "正在解析播放地址…"
+                                } else if (movie.resumePositionMs > 0L) {
                                     "继续观看  ${formatDuration(movie.resumePositionMs)}"
                                 } else {
                                     "播放"

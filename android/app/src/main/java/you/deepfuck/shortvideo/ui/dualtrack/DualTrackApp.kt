@@ -1,0 +1,464 @@
+package you.deepfuck.shortvideo.ui.dualtrack
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import you.deepfuck.shortvideo.AuthenticationState
+import you.deepfuck.shortvideo.DualTrackViewModel
+import you.deepfuck.shortvideo.data.V1MainTab
+import you.deepfuck.shortvideo.data.V1MediaSource
+import you.deepfuck.shortvideo.ui.AppUpdateDialog
+import you.deepfuck.shortvideo.ui.ShortVideoTheme
+
+@Composable
+internal fun DualTrackApp(
+    viewModel: DualTrackViewModel,
+    pipMode: Boolean,
+    fullscreen: Boolean,
+    onFullscreenChanged: (Boolean) -> Unit,
+    onPipRequested: () -> Unit,
+    onDownloadAppUpdate: () -> Unit,
+    onInstallAppUpdate: (String) -> Unit,
+    onOpenLegacyLibrary: () -> Unit,
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val snapshot by viewModel.playback.snapshot.collectAsStateWithLifecycle()
+
+    var pendingClearHistory by rememberSaveable { mutableStateOf(false) }
+    var pendingLogout by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteSource by remember { mutableStateOf<V1MediaSource?>(null) }
+
+    DualTrackTheme(mode = state.theme) {
+        val colors = LocalDualTrackColors.current
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = colors.bgBase,
+            contentColor = colors.textPrimary,
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (state.authState) {
+                    AuthenticationState.CHECKING -> {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp)
+                        }
+                    }
+
+                    AuthenticationState.SIGNED_OUT -> {
+                        AuthGateScreen(
+                            loading = state.loggingIn,
+                            errorMessage = state.authError,
+                            onLogin = viewModel::login,
+                        )
+                    }
+
+                    AuthenticationState.SIGNED_IN -> {
+                        BackHandler(enabled = state.drawerMode != null) {
+                            viewModel.openDrawer(null)
+                        }
+                        BackHandler(enabled = state.playerOpen && state.drawerMode == null) {
+                            if (fullscreen) {
+                                onFullscreenChanged(false)
+                            } else {
+                                viewModel.closePlayer()
+                            }
+                        }
+                        BackHandler(enabled = !state.playerOpen && state.detailOpen) {
+                            viewModel.closeDetail()
+                        }
+                        BackHandler(enabled = !state.playerOpen && !state.detailOpen && state.historyOpen) {
+                            viewModel.closeHistory()
+                        }
+
+                        // Base 4-Tab Shell
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding(),
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                when (state.activeTab) {
+                                    V1MainTab.CATALOG -> CatalogScreen(
+                                        categories = state.categories,
+                                        selectedCategory = state.selectedCategory,
+                                        sortMode = state.sortMode,
+                                        qualityFilter = state.qualityFilter,
+                                        heroItems = state.heroItems,
+                                        items = state.catalogItems,
+                                        loading = state.catalogLoading,
+                                        error = state.catalogError,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onSelectCategory = viewModel::selectCategory,
+                                        onCycleSort = viewModel::cycleSortMode,
+                                        onToggleQuality = viewModel::toggleQualityFilter,
+                                        onOpenHistory = viewModel::openHistory,
+                                        onRefresh = viewModel::loadExplore,
+                                        onOpenDetail = { viewModel.openDetail(it) },
+                                    )
+                                    V1MainTab.FAVORITES -> FavoritesScreen(
+                                        favorites = state.favorites,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onOpenDetail = { viewModel.openDetail(it) },
+                                        onOpenHistory = viewModel::openHistory,
+                                    )
+                                    V1MainTab.SEARCH -> SearchScreen(
+                                        query = state.searchQuery,
+                                        sourceFilter = state.searchSourceFilter,
+                                        recentSearches = state.recentSearches,
+                                        results = state.searchResults,
+                                        loading = state.searchLoading,
+                                        error = state.searchError,
+                                        failedSources = state.searchFailedSources,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onQueryChange = viewModel::updateSearchQuery,
+                                        onSourceFilterChange = viewModel::updateSearchSourceFilter,
+                                        onClearRecent = viewModel::clearRecentSearches,
+                                        onOpenDetail = { viewModel.openDetail(it) },
+                                    )
+                                    V1MainTab.SETTINGS -> SettingsScreen(
+                                        theme = state.theme,
+                                        sources = state.sources,
+                                        pingingAll = state.pingingAllSources,
+                                        onToggleTheme = viewModel::toggleTheme,
+                                        onPingAll = viewModel::pingAllSources,
+                                        onOpenAddSource = viewModel::openAddSourceModal,
+                                        onOpenEditSource = viewModel::openEditSourceModal,
+                                        onToggleSourceEnabled = viewModel::toggleSourceEnabled,
+                                        onDeleteSource = { pendingDeleteSource = it },
+                                        onCheckUpdate = viewModel::checkForAppUpdate,
+                                        onClearCaches = viewModel::clearLocalCaches,
+                                        onOpenLegacyLibrary = onOpenLegacyLibrary,
+                                        onRequestLogout = { pendingLogout = true },
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = colors.borderSubtle)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.bgGlass)
+                                    .navigationBarsPadding()
+                                    .height(58.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                V1MainTab.entries.forEach { tab ->
+                                    val selected = tab == state.activeTab
+                                    val icon = when (tab) {
+                                        V1MainTab.CATALOG -> Icons.Outlined.Movie
+                                        V1MainTab.FAVORITES -> Icons.Outlined.Bookmark
+                                        V1MainTab.SEARCH -> Icons.Outlined.Search
+                                        V1MainTab.SETTINGS -> Icons.Outlined.Settings
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(58.dp)
+                                            .clickable { viewModel.selectTab(tab) },
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = tab.label,
+                                            tint = if (selected) colors.accent else colors.textTertiary,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                        Text(
+                                            text = tab.label,
+                                            color = if (selected) colors.accent else colors.textTertiary,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // History Fullscreen Subview
+                        if (state.historyOpen) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .navigationBarsPadding(),
+                            ) {
+                                HistoryScreen(
+                                    history = state.history,
+                                    imageLoader = viewModel.imageLoader,
+                                    resolveImageUrl = viewModel::resolveImageUrl,
+                                    onClose = viewModel::closeHistory,
+                                    onPlayRecord = { rec ->
+                                        viewModel.closeHistory()
+                                        viewModel.openDetail(rec.toMediaItem(), autoPlayRecord = rec)
+                                    },
+                                    onOpenDetail = { item ->
+                                        viewModel.closeHistory()
+                                        viewModel.openDetail(item)
+                                    },
+                                    onDeleteItem = viewModel::deleteHistoryItem,
+                                    onRequestClearAll = { pendingClearHistory = true },
+                                )
+                            }
+                        }
+
+                        // Detail Fullscreen Subview
+                        if (state.detailOpen) {
+                            val activeRoute = state.detail?.routes?.firstOrNull { it.routeId == state.selectedRouteId }
+                                ?: state.detail?.routes?.firstOrNull()
+                            val detailItem = state.detail?.item
+                            val isFav = detailItem?.id?.let { it in state.favoriteIds } == true
+                            val historyRec = detailItem?.id?.let { id -> state.history.firstOrNull { it.itemId == id } }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .navigationBarsPadding(),
+                            ) {
+                                DetailScreen(
+                                    detail = state.detail,
+                                    loading = state.detailLoading,
+                                    error = state.detailError,
+                                    activeRoute = activeRoute,
+                                    isFavorite = isFav,
+                                    historyRecord = historyRec,
+                                    imageLoader = viewModel.imageLoader,
+                                    resolveImageUrl = viewModel::resolveImageUrl,
+                                    onClose = viewModel::closeDetail,
+                                    onPlay = { ep, startMs -> viewModel.startPlayback(ep, startMs) },
+                                    onToggleFavorite = { detailItem?.let(viewModel::toggleFavorite) },
+                                    onOpenRoutes = {
+                                        viewModel.openDrawer(you.deepfuck.shortvideo.data.V1DrawerMode.ROUTES)
+                                    },
+                                    onRetry = viewModel::retryDetail,
+                                )
+                            }
+                        }
+
+                        // Native Media3 Video Player Subview
+                        if (state.playerOpen && state.detail != null) {
+                            val detail = state.detail!!
+                            val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
+                                ?: detail.routes.firstOrNull()
+                            val isFav = detail.item.id in state.favoriteIds
+                            DualTrackPlayerScreen(
+                                detail = detail,
+                                snapshot = snapshot,
+                                player = viewModel.playback.player,
+                                playerState = state.playerState,
+                                statusText = state.playerStatusText,
+                                fatalErrorCode = state.fatalErrorCode,
+                                episode = state.playerEpisode,
+                                activeRoute = activeRoute,
+                                playInfo = state.playInfo,
+                                isFavorite = isFav,
+                                aspectMode = state.aspectMode,
+                                fullscreen = fullscreen,
+                                pipMode = pipMode,
+                                fallbackNotice = state.fallbackNotice,
+                                onClose = {
+                                    if (fullscreen) onFullscreenChanged(false)
+                                    viewModel.closePlayer()
+                                },
+                                onTogglePlayback = viewModel.playback::togglePlayback,
+                                onSeekTo = viewModel.playback::seekTo,
+                                onSeekBy = viewModel.playback::seekBy,
+                                onSetSpeed = viewModel.playback::setPlaybackSpeed,
+                                onSetVolume = viewModel.playback::setVolume,
+                                onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
+                                onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
+                                onCycleAspect = viewModel::cycleAspectMode,
+                                onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
+                                onRequestPip = onPipRequested,
+                                onOpenDrawer = viewModel::openDrawer,
+                                onUndoFallback = viewModel::undoFallback,
+                                onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
+                                onSearchOtherSources = {
+                                    if (fullscreen) onFullscreenChanged(false)
+                                    viewModel.searchOtherSources(detail.item.title)
+                                },
+                            )
+                        }
+
+                        // Context Drawer (Routes / Episodes / Audio Tracks / Settings)
+                        ContextDrawerSheet(
+                            mode = state.drawerMode,
+                            routes = state.detail?.routes.orEmpty(),
+                            selectedRouteId = state.selectedRouteId,
+                            currentEpisode = state.playerEpisode,
+                            audioTracks = state.audioTracks,
+                            aspectMode = state.aspectMode,
+                            currentSpeed = snapshot.playbackSpeed,
+                            onDismiss = { viewModel.openDrawer(null) },
+                            onSelectRoute = viewModel::selectRoute,
+                            onSelectEpisode = viewModel::switchEpisode,
+                            onSelectAudioTrack = viewModel::selectAudioTrack,
+                            onCycleAspect = viewModel::cycleAspectMode,
+                            onSetSpeed = viewModel.playback::setPlaybackSpeed,
+                        )
+
+                        // Source Editor / Import Modal
+                        SourceEditorDialog(
+                            open = state.sourceModalOpen,
+                            editingSource = state.editingSource,
+                            saving = state.savingSource,
+                            preflighting = state.preflighting,
+                            preflightResult = state.preflightResult,
+                            onDismiss = viewModel::closeSourceModal,
+                            onPreflight = viewModel::preflightSource,
+                            onSave = viewModel::saveSource,
+                            onImportJson = viewModel::importSourcesJson,
+                            onToast = viewModel::showToast,
+                        )
+
+                        // Confirm Dialogs
+                        if (pendingClearHistory) {
+                            ConfirmActionDialog(
+                                title = "清空观看历史",
+                                message = "确定删除全部云端观看与续播进度记录吗？",
+                                confirmLabel = "清空",
+                                onConfirm = {
+                                    pendingClearHistory = false
+                                    viewModel.clearAllHistory()
+                                },
+                                onDismiss = { pendingClearHistory = false },
+                            )
+                        }
+                        if (pendingLogout) {
+                            ConfirmActionDialog(
+                                title = "退出登录",
+                                message = "退出后需要重新输入访问密码登录。",
+                                confirmLabel = "退出",
+                                onConfirm = {
+                                    pendingLogout = false
+                                    viewModel.logout()
+                                },
+                                onDismiss = { pendingLogout = false },
+                            )
+                        }
+                        pendingDeleteSource?.let { target ->
+                            ConfirmActionDialog(
+                                title = "删除片源",
+                                message = "确定删除「${target.name}」吗？相关聚合线路将立即移除。",
+                                confirmLabel = "删除",
+                                onConfirm = {
+                                    pendingDeleteSource = null
+                                    viewModel.deleteSource(target.id)
+                                },
+                                onDismiss = { pendingDeleteSource = null },
+                            )
+                        }
+
+                        // Native In-App Update Dialog (wrapped in ShortVideoTheme for consistent legacy dialog tokens)
+                        ShortVideoTheme(skin = if (state.theme.apiValue == "light") "graphite-cyan" else "obsidian-coral") {
+                            AppUpdateDialog(
+                                state = state.appUpdate,
+                                onDismiss = viewModel::dismissAppUpdate,
+                                onCheck = viewModel::checkForAppUpdate,
+                                onDownload = onDownloadAppUpdate,
+                                onInstall = onInstallAppUpdate,
+                            )
+                        }
+                    }
+                }
+
+                // Bottom Toast Pill
+                state.toastMessage?.let { msg ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 76.dp, start = 20.dp, end = 20.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.bgCard.copy(alpha = 0.95f))
+                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = msg,
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalDualTrackColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        title = { Text(title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold) },
+        text = { Text(message, color = colors.textSecondary, fontSize = 13.sp) },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.danger,
+                    contentColor = colors.textOnAccent,
+                ),
+            ) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = colors.textSecondary)
+            }
+        },
+    )
+}

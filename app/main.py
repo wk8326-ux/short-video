@@ -25,6 +25,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.alist import AListError
+from app.aggregator import (
+    MediaAggregator,
+    source_health_level,
+    source_protocol_label,
+)
 from app.app_update import AppUpdateStore, InvalidUpdateManifest, UpdateNotPublished
 from app.auth import LoginRateLimiter, SESSION_COOKIE, SessionManager, verify_password
 from app.catalog_cache import AsyncCatalogCache, cached_catalog_endpoint
@@ -52,6 +57,7 @@ from app.media_proxy import (
 )
 from app.media_sources import MediaSourceRegistry
 from app.scanner import ResumableScanner, initial_steps
+from app.stream_proxy import StreamProxyService, validate_image_proxy_url
 from app.movie_metadata import parse_movie_filename
 from app.shared_metadata import (
     INDEX_DB_FILENAME,
@@ -77,7 +83,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("short-video")
 
-APP_VERSION = "1.9.5"
+APP_VERSION = "2.0.0"
 settings = Settings.from_env()
 settings.validate()
 database = LibraryDatabase(settings.database_path)
@@ -91,6 +97,8 @@ session_manager = SessionManager(
 login_limiter = LoginRateLimiter()
 catalog_cache = AsyncCatalogCache(ttl_seconds=3.0, max_entries=512)
 playback_proxy = MediaPlaybackProxy()
+stream_proxy = StreamProxyService()
+media_aggregator = MediaAggregator(database, source_registry, stream_proxy)
 
 scan_state: dict[str, Any] = {
     "running": False,
@@ -1763,6 +1771,7 @@ async def lifespan(_: FastAPI):
     )
     await source_registry.initialize()
     await playback_proxy.open()
+    await stream_proxy.open()
     orphaned = await asyncio.to_thread(database.reconcile_orphaned_scan_jobs)
     if orphaned:
         logger.warning(
@@ -1821,6 +1830,7 @@ async def lifespan(_: FastAPI):
         if metadata_client is not None:
             await metadata_client.close()
         await playback_proxy.close()
+        await stream_proxy.close()
         await source_registry.close()
 
 
@@ -1949,12 +1959,13 @@ class MediaSourceRequest(BaseModel):
     rootPath: str = Field(default="", max_length=500)
     rootPaths: list[str] = Field(default_factory=list)
     excludedPaths: list[str] = Field(default_factory=list, max_length=200)
-    section: Literal["feed", "asmr", "movie", "drama"]
+    section: Literal["feed", "asmr", "movie", "drama"] = "movie"
     scanMode: Literal["tree", "authors", "authors_recursive"] | None = None
     anonymous: bool = True
     token: str = Field(default="", max_length=2000)
     username: str = Field(default="", max_length=200)
     password: str = Field(default="", max_length=500)
+    quality: str = Field(default="自动", max_length=40)
     enabled: bool = True
 
 
@@ -1989,6 +2000,7 @@ def normalize_source_payload(payload: MediaSourceRequest) -> dict[str, Any]:
             "token": "",
             "username": "",
             "password": "",
+            "quality": payload.quality.strip() or "自动",
             "enabled": payload.enabled,
         }
     if payload.provider == "tvbox":
@@ -2026,6 +2038,7 @@ def normalize_source_payload(payload: MediaSourceRequest) -> dict[str, Any]:
             "token": "",
             "username": "",
             "password": "",
+            "quality": payload.quality.strip() or "1080P",
             "enabled": payload.enabled,
         }
     parsed = urlsplit(base_url)
@@ -2061,6 +2074,7 @@ def normalize_source_payload(payload: MediaSourceRequest) -> dict[str, Any]:
         "token": payload.token.strip(),
         "username": payload.username.strip(),
         "password": payload.password,
+        "quality": payload.quality.strip() or "4K 原画",
         "enabled": payload.enabled,
     }
 
@@ -2076,10 +2090,17 @@ def public_source(
         source["id"],
         {"running": False, "lastSuccess": None, "lastError": None, "directories": 0},
     )
+    breaker_snap = source_registry.get_circuit_breaker(str(source["id"])).snapshot()
+    latency_ms = breaker_snap["latency_ms"]
+    if latency_ms is None:
+        latency_ms = source.get("latency_ms")
+    circuit_state = str(breaker_snap["circuit_state"] or source.get("circuit_state") or "CLOSED")
+    provider = str(source["provider"])
     payload = {
         "id": source["id"],
         "name": source["name"],
-        "provider": source["provider"],
+        "provider": provider,
+        "protocol": source_protocol_label(provider, str(source.get("base_url") or "")),
         "baseUrl": source["base_url"],
         "rootPath": source["root_path"],
         "rootPaths": list(source["root_paths"]),
@@ -2089,6 +2110,12 @@ def public_source(
         "anonymous": source["anonymous"],
         "usernameConfigured": bool(source["username"]),
         "tokenConfigured": bool(source["token"]),
+        "quality": str(source.get("quality") or ("4K 原画" if provider in {"alist", "openlist"} else "1080P")),
+        "latencyMs": int(latency_ms) if latency_ms is not None else None,
+        "circuitState": circuit_state,
+        "failCount": int(breaker_snap["fail_count"]),
+        "cooldownUntil": breaker_snap["cooldown_until"],
+        "health": source_health_level(latency_ms, circuit_state),
         "enabled": source["enabled"],
         "videos": int(source.get("videos") or 0),
         "bytes": int(source.get("bytes") or 0),
@@ -5700,6 +5727,277 @@ async def poster(video_id: int):
     if not video or not video.get("thumb"):
         raise HTTPException(status_code=404, detail="Poster not found")
     return RedirectResponse(video["thumb"], status_code=302, headers={"Cache-Control": "private, max-age=300"})
+
+
+# ===== Dual-Track Aggregation V1 Contract Endpoints =====
+
+class SourcePreflightRequest(BaseModel):
+    provider: Literal["alist", "openlist", "tvbox", "html"] = "alist"
+    baseUrl: str = Field(default="", max_length=2000)
+    rootPath: str = Field(default="/", max_length=500)
+    token: str = Field(default="", max_length=2000)
+    username: str = Field(default="", max_length=200)
+    password: str = Field(default="", max_length=500)
+    anonymous: bool = True
+
+
+class V1FavoriteRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    poster_url: str = Field(default="", max_length=1000)
+    category: str = Field(default="电影", max_length=40)
+    year: int | None = None
+    rating: float = 0.0
+    quality_tag: str = Field(default="", max_length=40)
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class V1HistoryRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    poster_url: str = Field(default="", max_length=1000)
+    category: str = Field(default="电影", max_length=40)
+    episode: int = Field(default=1, ge=1)
+    episodes_count: int = Field(default=1, ge=1)
+    position_sec: float = Field(default=0.0, ge=0.0)
+    duration_sec: float = Field(default=0.0, ge=0.0)
+    route_id: str | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class V1SourcesImportRequest(BaseModel):
+    version: str | None = None
+    source: dict[str, Any] | None = None
+    sources: list[dict[str, Any]] | None = None
+
+
+@app.get("/api/v1/media/explore")
+async def v1_media_explore(
+    category: str = "全部",
+    sort: Literal["hot", "rating", "year"] = "hot",
+    quality: str = "全部",
+    limit: int = Query(default=60, ge=1, le=200),
+) -> dict[str, Any]:
+    return await media_aggregator.explore(
+        category=category,
+        sort=sort,
+        quality=quality,
+        limit=limit,
+    )
+
+
+@app.get("/api/v1/media/search")
+async def v1_media_search(
+    q: str = Query(default="", max_length=120),
+    source_filter: Literal["all", "alist", "tvbox"] = "all",
+) -> dict[str, Any]:
+    return await media_aggregator.search(query=q, source_filter=source_filter)
+
+
+@app.get("/api/v1/media/detail")
+async def v1_media_detail(id: str = Query(..., min_length=1, max_length=128)) -> dict[str, Any]:
+    detail = await media_aggregator.detail(id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="未找到目标影视详情")
+    return detail
+
+
+@app.get("/api/v1/media/play-info")
+async def v1_media_play_info(
+    item_id: str = Query(..., min_length=1, max_length=128),
+    route_id: str | None = Query(default=None, max_length=200),
+    episode: int = Query(default=1, ge=1),
+) -> dict[str, Any]:
+    try:
+        return await media_aggregator.play_info(
+            item_id=item_id,
+            route_id=route_id,
+            episode=episode,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (TVBoxError, AListError, MediaProxyError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/media/image-proxy")
+async def v1_media_image_proxy(
+    request: Request,
+    url: str = Query(..., min_length=1, max_length=2000),
+    w: int | None = Query(default=None),
+):
+    try:
+        validated = validate_image_proxy_url(url)
+    except MediaProxyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _proxy_movie_image(
+        validated,
+        request.headers.get("if-none-match"),
+        _requested_image_width(w),
+    )
+
+
+@app.api_route("/api/v1/stream/proxy", methods=["GET", "HEAD"])
+async def v1_stream_proxy(
+    request: Request,
+    token: str = Query(..., min_length=1, max_length=256),
+):
+    try:
+        return await stream_proxy.handle_stream(token, request)
+    except UnknownPlaybackToken as exc:
+        raise HTTPException(status_code=404, detail="流代理令牌已过期") from exc
+    except MediaProxyError as exc:
+        logger.warning("V1 stream proxy failed: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/favorites")
+async def v1_list_favorites() -> dict[str, Any]:
+    items = await asyncio.to_thread(database.list_v1_favorites)
+    return {"items": items}
+
+
+@app.put("/api/v1/favorites/{item_id}")
+async def v1_put_favorite(item_id: str, payload: V1FavoriteRequest) -> dict[str, Any]:
+    saved = await asyncio.to_thread(
+        database.upsert_v1_favorite,
+        {"item_id": item_id, **payload.model_dump()},
+    )
+    return saved
+
+
+@app.delete("/api/v1/favorites/{item_id}")
+async def v1_delete_favorite(item_id: str) -> dict[str, Any]:
+    deleted = await asyncio.to_thread(database.delete_v1_favorite, item_id)
+    return {"deleted": deleted, "item_id": item_id}
+
+
+@app.get("/api/v1/history")
+async def v1_list_history(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    items = await asyncio.to_thread(database.list_v1_history, limit=limit)
+    return {"items": items}
+
+
+@app.put("/api/v1/history/{item_id}")
+async def v1_put_history(item_id: str, payload: V1HistoryRequest) -> dict[str, Any]:
+    saved = await asyncio.to_thread(
+        database.upsert_v1_history,
+        {"item_id": item_id, **payload.model_dump()},
+    )
+    return saved
+
+
+@app.delete("/api/v1/history/{item_id}")
+async def v1_delete_history_item(item_id: str) -> dict[str, Any]:
+    deleted = await asyncio.to_thread(database.delete_v1_history, item_id)
+    return {"deleted": deleted, "item_id": item_id}
+
+
+@app.delete("/api/v1/history")
+async def v1_clear_history() -> dict[str, Any]:
+    count = await asyncio.to_thread(database.clear_v1_history)
+    return {"cleared": count}
+
+
+@app.get("/api/v1/sources")
+async def v1_list_sources() -> dict[str, Any]:
+    sources = await asyncio.to_thread(database.list_media_sources)
+    top_level = [public_source(s, include_details=False) for s in sources if not s.get("parent_source_id")]
+    return {"items": top_level}
+
+
+@app.post("/api/v1/sources", status_code=201)
+async def v1_create_source(payload: MediaSourceRequest) -> dict[str, Any]:
+    return await add_source(payload)
+
+
+@app.put("/api/v1/sources/{source_id}")
+async def v1_update_source(source_id: str, payload: MediaSourceRequest) -> dict[str, Any]:
+    return await update_source(source_id, payload)
+
+
+@app.delete("/api/v1/sources/{source_id}")
+async def v1_delete_source(source_id: str) -> dict[str, Any]:
+    return await delete_source(source_id)
+
+
+@app.post("/api/v1/sources/ping")
+@app.post("/api/admin/sources/ping")
+async def v1_ping_sources() -> dict[str, Any]:
+    results = await source_registry.ping_all_sources(timeout=4.0)
+    sources = await asyncio.to_thread(database.list_media_sources)
+    top_level = [public_source(s, include_details=False) for s in sources if not s.get("parent_source_id")]
+    return {"results": results, "items": top_level}
+
+
+@app.post("/api/v1/sources/preflight")
+@app.post("/api/admin/sources/preflight")
+async def v1_preflight_source(payload: SourcePreflightRequest) -> dict[str, Any]:
+    return await source_registry.preflight_source(
+        provider=payload.provider,
+        base_url=payload.baseUrl,
+        root_path=payload.rootPath,
+        token=payload.token,
+        username=payload.username,
+        password=payload.password,
+        anonymous=payload.anonymous,
+        timeout=4.0,
+    )
+
+
+@app.post("/api/v1/sources/{source_id}/report-failure")
+async def v1_report_source_failure(
+    source_id: str,
+    force_open: bool = True,
+) -> dict[str, Any]:
+    existing = await asyncio.to_thread(database.get_media_source, source_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="媒体源不存在")
+    snap = await asyncio.to_thread(
+        source_registry.record_source_failure,
+        source_id,
+        force_open=force_open,
+    )
+    return {"id": source_id, **snap}
+
+
+@app.post("/api/v1/sources/import")
+async def v1_import_sources(payload: V1SourcesImportRequest) -> dict[str, Any]:
+    candidates: list[dict[str, Any]] = []
+    if isinstance(payload.sources, list):
+        candidates.extend(payload.sources)
+    elif isinstance(payload.source, dict):
+        candidates.append(payload.source)
+    if not candidates:
+        raise HTTPException(status_code=422, detail="配置文件中没有可导入的资源源")
+
+    imported: list[dict[str, Any]] = []
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or entry.get("type") or "alist").lower()
+        if provider not in {"alist", "openlist", "tvbox", "html"}:
+            provider = "alist"
+        base_url = str(entry.get("baseUrl") or entry.get("url") or "").strip()
+        name = str(entry.get("name") or "导入源").strip()
+        if not base_url:
+            continue
+        req = MediaSourceRequest(
+            name=name[:80],
+            provider=provider,  # type: ignore[arg-type]
+            baseUrl=base_url,
+            rootPath=str(entry.get("rootPath") or entry.get("path") or "/"),
+            section=str(entry.get("section") or ("drama" if provider == "html" else "movie")),  # type: ignore[arg-type]
+            anonymous=bool(entry.get("anonymous", True)),
+            quality=str(entry.get("quality") or "自动"),
+            enabled=bool(entry.get("enabled", True)),
+        )
+        try:
+            created = await add_source(req)
+            imported.append(created)
+        except HTTPException:
+            continue
+    if not imported:
+        raise HTTPException(status_code=409, detail="所有导入条目均无效或已存在")
+    return {"imported": len(imported), "items": imported}
 
 
 static_dir = Path(settings.static_dir)

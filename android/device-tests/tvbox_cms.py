@@ -53,10 +53,14 @@ def main():
                         '二级':'js:VOD='+json.dumps(vod)+';', '搜索':'*', 'play_parse':True,
                         'lazy':'js:input='+json.dumps({'parse':0, 'url':base+'/protected/sample.m3u8','header':{'X-TVBox-Test':'fixture'}})+';'}
                     return self.send_bytes(('var rule='+json.dumps(rule,ensure_ascii=False)+';').encode(), 'application/javascript')
-                if parsed.path in ("/js-config.json", "/jar-config.json", "/js-proxy-config.json", "/js-sniff-config.json", "/jar-proxy-config.json", "/global-js-config.json"):
+                if parsed.path in ("/js-config.json", "/jar-config.json", "/js-proxy-config.json", "/js-sniff-config.json", "/jar-proxy-config.json", "/jar-static-proxy-config.json", "/global-js-config.json"):
                     is_jar = parsed.path.startswith('/jar')
-                    payload = {"sites": [{"key": "local-jar" if is_jar else "local-js", "name": "JAR test" if is_jar else "JS test",
-                        "type": 3, "api": "csp_Fixture" if is_jar else f"{base}/global-spider.js" if 'global' in parsed.path else f"{base}/spider.js", "ext": {"base": base, "mode": "proxy" if 'proxy' in parsed.path else 'sniff' if 'sniff' in parsed.path else 'direct'}}]}
+                    is_static_proxy = parsed.path == '/jar-static-proxy-config.json'
+                    key = 'local-jar-static-proxy' if is_static_proxy else 'local-jar' if is_jar else 'local-js'
+                    api = 'csp_StaticFixture' if is_static_proxy else 'csp_Fixture' if is_jar else f"{base}/global-spider.js" if 'global' in parsed.path else f"{base}/spider.js"
+                    mode = 'static-proxy' if is_static_proxy else 'proxy' if 'proxy' in parsed.path else 'sniff' if 'sniff' in parsed.path else 'direct'
+                    payload = {"sites": [{"key": key, "name": "JAR static proxy test" if is_static_proxy else "JAR test" if is_jar else "JS test",
+                        "type": 3, "api": api, "ext": {"base": base, "mode": mode}}]}
                     if is_jar:
                         if not args.jar:
                             return self.send_error(404, "Start fixture with --jar")

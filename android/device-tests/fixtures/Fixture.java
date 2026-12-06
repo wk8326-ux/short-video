@@ -41,7 +41,13 @@ public class Fixture extends Spider {
     }
     @Override public Object[] proxyLocal(Map<String,String> params) throws Exception {
         if (!"playlist".equals(params.get("do"))) throw new IllegalArgumentException("Proxy query lost");
-        HttpURLConnection connection = (HttpURLConnection)new URL(base+"/protected/sample.m3u8").openConnection();
+        return playlistResponse(base+"/protected/sample.m3u8");
+    }
+    static Object[] playlistResponse(String address) throws Exception {
+        URL url = new URL(address);
+        HttpURLConnection connection = (HttpURLConnection)url.openConnection();
+        connection.setConnectTimeout(5000);
+        connection.setReadTimeout(5000);
         connection.setRequestProperty("X-TVBox-Test","fixture");
         String playlist;
         try(java.io.InputStream input=connection.getInputStream()) {
@@ -50,6 +56,7 @@ public class Fixture extends Spider {
             while((read=input.read(bytes))!=-1)output.write(bytes,0,read);
             playlist=new String(output.toByteArray(),java.nio.charset.StandardCharsets.UTF_8);
         } finally { connection.disconnect(); }
+        String base = url.getProtocol()+"://"+url.getAuthority();
         playlist=playlist.replaceAll("(?m)^(sample-\\d+\\.ts)$",base+"/protected/$1");
         return new Object[]{200,"application/vnd.apple.mpegurl",new ByteArrayInputStream(playlist.getBytes(java.nio.charset.StandardCharsets.UTF_8))};
     }
