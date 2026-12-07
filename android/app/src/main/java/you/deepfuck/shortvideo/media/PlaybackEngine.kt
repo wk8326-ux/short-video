@@ -531,6 +531,12 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         chunkCache = multiRangeChunkCache,
         executor = multiRangeExecutor,
         onOpenMetric = ::recordMultiRangeOpenMetric,
+        onFallback = { reason, code, pos ->
+            logs.warning(
+                "multi_range_fallback",
+                "media=${currentEntry?.id} reason=$reason code=$code pos=$pos",
+            )
+        },
     )
     private val streamRedirectResolver = StreamRedirectResolver(cloudParallelHttpClient, streamRedirectCache)
     private val upstreamFactory = ResolvingDataSource.Factory(
@@ -547,12 +553,12 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
 
     private val loadControl: DefaultLoadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
-            25_000,               // minBufferMs
-            50_000,               // maxBufferMs
-            STARTUP_BUFFER_MS,    // bufferForPlaybackMs: faster first frame
-            REBUFFER_PLAYBACK_MS, // bufferForPlaybackAfterRebufferMs: faster seek recovery
+            35_000,               // minBufferMs: deeper cushion for cloud-drive jitter
+            90_000,               // maxBufferMs: hold more decoded ahead buffer
+            STARTUP_BUFFER_MS,    // bufferForPlaybackMs: crisp startup without instant underflow
+            REBUFFER_PLAYBACK_MS, // bufferForPlaybackAfterRebufferMs: prevent post-seek stutter loops
         )
-        .setTargetBufferBytes(64 * 1024 * 1024)
+        .setTargetBufferBytes(128 * 1024 * 1024)
         .setPrioritizeTimeOverSizeThresholds(false)
         .setBackBuffer(15_000, true)
         .build()
@@ -1345,8 +1351,8 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private companion object {
         val PLAY_PATH = Regex("^/api/videos/(\\d+)/play$")
         const val RESOLVED_URL_TTL_MS = 300_000L
-        const val STARTUP_BUFFER_MS = 600
-        const val REBUFFER_PLAYBACK_MS = 1_500
+        const val STARTUP_BUFFER_MS = 1_000
+        const val REBUFFER_PLAYBACK_MS = 3_500
         const val MULTI_RANGE_POOL_THREADS = 20
         const val MAX_FULL_SHORT_BYTES = 96L * 1024 * 1024
         const val SHORT_PREFIX_BYTES = 24L * 1024 * 1024

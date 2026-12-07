@@ -670,4 +670,70 @@ class MultiRangeDataSourceTest {
         assertTrue(ordered[1] is Inet4Address)
         assertEquals(listOf(ipv4a, ipv4b, ipv6a, ipv6b), ordered)
     }
+
+    @Test
+    fun nonZeroShortProbeDoesNotTriggerEagerPrefetchAndEscalatesOnSequentialRead() {
+        val seenRanges = Collections.synchronizedList(mutableListOf<String>())
+        val fallbackReasons = Collections.synchronizedList(mutableListOf<String>())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                seenRanges.add(rangeHeader)
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val reqEnd = match?.groupValues?.get(2)?.toIntOrNull() ?: (payload.size - 1)
+                val end = minOf(reqEnd, payload.size - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(slice))
+            }
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 6,
+            minParallelFileBytes = 32L * 1024L,
+            onFallback = { reason, _, _ -> fallbackReasons.add(reason) },
+        )
+
+        val url = server.url("/lazy-probe.mkv").toString()
+        // Short probe at non-zero offset (e.g. MKV Cues / MP4 index probe reading only 2 KiB)
+        val probe = factory.createDataSource()
+        probe.open(DataSpec.Builder().setUri(url).setPosition(32_768L).build())
+        val smallBuf = ByteArray(2048)
+        var got = 0
+        while (got < smallBuf.size) {
+            val n = probe.read(smallBuf, got, smallBuf.size - got)
+            if (n == C.RESULT_END_OF_INPUT) break
+            got += n
+        }
+        probe.close()
+        assertEquals(2048, got)
+        assertArrayEquals(payload.copyOfRange(32_768, 32_768 + 2048), smallBuf)
+        assertEquals("Short non-zero probe must not spawn eager prefetch", 1, seenRanges.size)
+        assertTrue(fallbackReasons.isEmpty())
+
+        // Sustained sequential read from non-zero offset escalates after crossing threshold (8 KiB in 16 KiB test)
+        seenRanges.clear()
+        chunkCache.clear()
+        val sustained = factory.createDataSource()
+        sustained.open(DataSpec.Builder().setUri(url).setPosition(16_384L).build())
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (true) {
+            val n = sustained.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        sustained.close()
+        assertArrayEquals(payload.copyOfRange(16_384, payload.size), out.toByteArray())
+        assertTrue("Sustained non-zero read should escalate to multi-range prefetch, got ${seenRanges.size}", seenRanges.size >= 3)
+    }
 }

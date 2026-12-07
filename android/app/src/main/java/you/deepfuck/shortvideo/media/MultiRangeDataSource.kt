@@ -275,6 +275,7 @@ internal class MultiRangeDataSource(
     private val chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES,
     private val concurrency: Int = DEFAULT_CONCURRENCY,
     private val minParallelFileBytes: Long = DEFAULT_MIN_PARALLEL_FILE_BYTES,
+    private val onFallback: ((reason: String, code: Int, position: Long) -> Unit)? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -287,6 +288,7 @@ internal class MultiRangeDataSource(
         private val chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES,
         private val concurrency: Int = DEFAULT_CONCURRENCY,
         private val minParallelFileBytes: Long = DEFAULT_MIN_PARALLEL_FILE_BYTES,
+        private val onFallback: ((reason: String, code: Int, position: Long) -> Unit)? = null,
     ) : DataSource.Factory {
         // Dedicated or shared HTTP/1.1 pool ensuring each concurrent Range fetch uses its own TCP socket
         private val parallelHttpClient: OkHttpClient = baseClient.newBuilder()
@@ -310,6 +312,7 @@ internal class MultiRangeDataSource(
                 chunkSizeBytes = chunkSizeBytes,
                 concurrency = concurrency,
                 minParallelFileBytes = minParallelFileBytes,
+                onFallback = onFallback,
             )
 
         /**
@@ -472,6 +475,8 @@ internal class MultiRangeDataSource(
 
     private var parallelMode = false
     private var readPosition = 0L
+    private var openStartPosition = 0L
+    private var bytesReadThisOpen = 0L
     private var totalFileLength = C.LENGTH_UNSET.toLong()
     private var bytesRemaining = C.LENGTH_UNSET.toLong()
     private var requestEndExclusive = Long.MAX_VALUE
@@ -494,6 +499,8 @@ internal class MultiRangeDataSource(
         currentUrl = url
         currentHeaders = dataSpec.httpRequestHeaders
         readPosition = dataSpec.position.coerceAtLeast(0L)
+        openStartPosition = readPosition
+        bytesReadThisOpen = 0L
         parallelMode = false
         unalignedHead = null
         requestEndExclusive = if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length > 0L) {
@@ -535,7 +542,7 @@ internal class MultiRangeDataSource(
             bytesRemaining = openLen
             opened = true
             transferStarted(dataSpec)
-            if (!isSmallExplicitRange) {
+            if (!isSmallExplicitRange && shouldEscalatePrefetch()) {
                 schedulePrefetchWindow(firstChunkIdx, windowBudget(cachedTotal, readPosition))
             }
             notifyOpenMetric(readPosition, cachedTotal, isAligned, hitMode = "cache", startNs = openStartNs)
@@ -559,7 +566,7 @@ internal class MultiRangeDataSource(
                 bytesRemaining = openLen
                 opened = true
                 transferStarted(dataSpec)
-                if (!isSmallExplicitRange) {
+                if (!isSmallExplicitRange && shouldEscalatePrefetch()) {
                     schedulePrefetchWindow(firstChunkIdx, windowBudget(cachedTotal, readPosition))
                 }
                 notifyOpenMetric(readPosition, cachedTotal, isAligned, hitMode = "inflight", startNs = openStartNs)
@@ -596,6 +603,7 @@ internal class MultiRangeDataSource(
             if (code == 429 || code == 503) {
                 resp.close()
                 chunkCache.markFallback(url)
+                onFallback?.invoke("open_http_$code", code, readPosition)
                 val len = openSingleStream(dataSpec, readPosition)
                 notifyOpenMetric(readPosition, len, isAligned, hitMode = "single", startNs = openStartNs)
                 return len
@@ -608,6 +616,7 @@ internal class MultiRangeDataSource(
 
             if (code != 206) {
                 chunkCache.markFallback(url)
+                onFallback?.invoke("open_non_206", code, readPosition)
                 val len = adoptSingleResponse(dataSpec, call, resp, skipBytes = readPosition)
                 notifyOpenMetric(readPosition, len, isAligned, hitMode = "single", startNs = openStartNs)
                 return len
@@ -704,7 +713,9 @@ internal class MultiRangeDataSource(
                         )
                     }
                 }
-                schedulePrefetchWindow(firstChunkIdx, windowBudget(totalLen, readPosition))
+                if (shouldEscalatePrefetch()) {
+                    schedulePrefetchWindow(firstChunkIdx, windowBudget(totalLen, readPosition))
+                }
             } else {
                 // Unaligned offset (e.g. tail Cues/moov probe or resume seek) or explicit truncated range:
                 // stream privately starting at exact readPosition without polluting aligned chunkCache.
@@ -730,7 +741,7 @@ internal class MultiRangeDataSource(
                         chunkDataSpec = headSpec,
                     )
                 }
-                if (headEndExclusive < minOf(totalLen, requestEndExclusive)) {
+                if (headEndExclusive < minOf(totalLen, requestEndExclusive) && shouldEscalatePrefetch()) {
                     schedulePrefetchWindow(firstChunkIdx + 1L, windowBudget(totalLen, readPosition))
                 }
             }
@@ -773,7 +784,14 @@ internal class MultiRangeDataSource(
                 val readCount = try {
                     activeHead.buffer.readAt(headOffset, buffer, offset, headMax)
                 } catch (rateErr: RateLimitedRangeException) {
-                    return fallbackToSingleStream(spec, buffer, offset, length)
+                    return fallbackToSingleStream(
+                        spec,
+                        buffer,
+                        offset,
+                        length,
+                        reason = "head_http_${rateErr.code}",
+                        code = rateErr.code,
+                    )
                 } catch (err: IOException) {
                     cancelLocalInFlight()
                     throw err
@@ -786,11 +804,20 @@ internal class MultiRangeDataSource(
                     continue
                 }
                 readPosition += readCount
+                bytesReadThisOpen += readCount
                 if (readPosition >= activeHead.endExclusive) {
                     unalignedHead = null
                 }
                 if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
                     bytesRemaining -= readCount
+                }
+                if (shouldEscalatePrefetch() &&
+                    activeHead.endExclusive < minOf(totalFileLength, requestEndExclusive)
+                ) {
+                    schedulePrefetchWindow(
+                        activeHead.endExclusive / chunkSizeBytes,
+                        windowBudget(totalFileLength, readPosition),
+                    )
                 }
                 bytesTransferred(readCount)
                 return readCount
@@ -798,7 +825,9 @@ internal class MultiRangeDataSource(
 
             val chunkIdx = readPosition / chunkSizeBytes
             val chunkOffset = (readPosition % chunkSizeBytes).toInt()
-            schedulePrefetchWindow(chunkIdx, windowBudget(totalFileLength, readPosition))
+            if (shouldEscalatePrefetch()) {
+                schedulePrefetchWindow(chunkIdx, windowBudget(totalFileLength, readPosition))
+            }
 
             val cachedBytes = chunkCache.get(currentUrl, chunkIdx)
             val readCount = if (cachedBytes != null) {
@@ -818,7 +847,14 @@ internal class MultiRangeDataSource(
                         try {
                             resolved.chunk.buffer.readAt(chunkOffset, buffer, offset, maxToRead)
                         } catch (rateErr: RateLimitedRangeException) {
-                            return fallbackToSingleStream(spec, buffer, offset, length)
+                            return fallbackToSingleStream(
+                                spec,
+                                buffer,
+                                offset,
+                                length,
+                                reason = "chunk_http_${rateErr.code}",
+                                code = rateErr.code,
+                            )
                         } catch (err: IOException) {
                             cancelLocalInFlight()
                             throw err
@@ -836,6 +872,7 @@ internal class MultiRangeDataSource(
             }
 
             readPosition += readCount
+            bytesReadThisOpen += readCount
             if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
                 bytesRemaining -= readCount
             }
@@ -862,14 +899,26 @@ internal class MultiRangeDataSource(
         data class InFlight(val chunk: InFlightChunk) : AlignedChunkSource
     }
 
+    private fun shouldEscalatePrefetch(): Boolean {
+        if (openStartPosition == 0L) return true
+        val threshold = minOf(
+            LAZY_PREFETCH_THRESHOLD_BYTES,
+            (chunkSizeBytes / 2).toLong().coerceAtLeast(1L),
+        )
+        return bytesReadThisOpen >= threshold
+    }
+
     private fun fallbackToSingleStream(
         spec: DataSpec,
         buffer: ByteArray,
         offset: Int,
         length: Int,
+        reason: String = "rate_limited",
+        code: Int = 429,
     ): Int {
         cancelLocalInFlight()
         chunkCache.markFallback(currentUrl)
+        onFallback?.invoke(reason, code, readPosition)
         parallelMode = false
         val resumeSpec = spec.buildUpon()
             .setPosition(readPosition)
@@ -1474,6 +1523,7 @@ internal class MultiRangeDataSource(
         const val HOT_HEAD_MAX_CHUNK_IDX = 3L
         const val STEADY_COALESCE_CHUNKS = 4
         private const val TAIL_PROBE_WINDOW_BYTES = 2L * 1024L * 1024L
+        private const val LAZY_PREFETCH_THRESHOLD_BYTES = 256L * 1024L
 
         private val CONTENT_RANGE_PATTERN = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+|\\*)")
 
