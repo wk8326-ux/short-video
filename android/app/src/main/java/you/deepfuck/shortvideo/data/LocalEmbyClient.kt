@@ -198,6 +198,7 @@ class LocalEmbyClient(
             V1SortMode.HOT -> "DateCreated,SortName" to "Descending"
             V1SortMode.RATING -> "CommunityRating,DateCreated" to "Descending"
             V1SortMode.YEAR -> "ProductionYear,PremiereDate,SortName" to "Descending"
+            V1SortMode.TITLE -> "SortName" to "Ascending"
         }
         val queryParams = buildList {
             if (!parentViewId.isNullOrBlank()) add("ParentId=${encodeUrl(parentViewId)}")

@@ -926,6 +926,9 @@ class LocalDualTrackEngine(
             V1SortMode.YEAR -> byQuality.sortedWith(
                 compareByDescending<V1MediaItem> { it.year }.thenByDescending { it.hot },
             )
+            V1SortMode.TITLE -> byQuality.sortedWith(
+                compareBy<V1MediaItem> { it.title.lowercase(Locale.ROOT) }.thenByDescending { it.year },
+            )
         }
     }
 

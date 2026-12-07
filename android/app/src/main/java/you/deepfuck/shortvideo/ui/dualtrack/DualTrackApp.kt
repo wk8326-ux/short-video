@@ -134,7 +134,7 @@ internal fun DualTrackApp(
                                 onSelectCategory = viewModel::selectCategory,
                                 onOpenFolder = viewModel::openAlistFolder,
                                 onNavigateUpFolder = viewModel::navigateUpAlistFolder,
-                                onCycleSort = viewModel::cycleSortMode,
+                                onSelectSort = viewModel::selectSortMode,
                                 onToggleQuality = viewModel::toggleQualityFilter,
                                 onOpenHistory = viewModel::openHistory,
                                 onRefresh = viewModel::loadExplore,

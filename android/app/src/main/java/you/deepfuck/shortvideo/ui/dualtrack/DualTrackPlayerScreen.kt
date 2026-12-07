@@ -17,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,8 +65,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -82,6 +81,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -393,33 +393,27 @@ internal fun DualTrackPlayerScreen(
             )
             if (showLoadingOverlay) {
                 val speedText = formatTransferSpeed(snapshot.downloadBytesPerSec)
-                val pillLabel = when (playerState) {
-                    V1PlayerMachineState.SOURCE_SWITCHING ->
-                        if (speedText.isNotEmpty()) "切源中 · $speedText" else "切源中..."
-                    V1PlayerMachineState.BUFFERING -> {
-                        val pct = snapshot.bufferReadyPercent.coerceIn(0, 99)
+                val readyPct = snapshot.bufferReadyPercent
+                val pillLabel = when {
+                    playerState == V1PlayerMachineState.SOURCE_SWITCHING || statusText.contains("切换") ->
+                        if (speedText.isNotEmpty()) "切源中 · $speedText" else "切源中"
+                    readyPct >= 0 -> {
+                        val pct = readyPct.coerceIn(0, 99)
                         if (speedText.isNotEmpty()) "缓冲 $pct% · $speedText" else "缓冲 $pct%"
                     }
-                    else -> {
-                        val base = when {
-                            snapshot.bufferReadyPercent > 0 -> "加载 ${snapshot.bufferReadyPercent.coerceIn(0, 99)}%"
-                            statusText.contains("切换") -> "切源中"
-                            else -> "加载中"
-                        }
-                        if (speedText.isNotEmpty()) "$base · $speedText" else base
-                    }
+                    else -> if (speedText.isNotEmpty()) "解析中 · $speedText" else "解析中"
                 }
                 Row(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.56f))
+                        .background(Color.Black.copy(alpha = 0.54f))
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(13.dp),
                         color = Color.White,
                         strokeWidth = 1.8.dp,
                     )
@@ -429,6 +423,35 @@ internal fun DualTrackPlayerScreen(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
+                    )
+                }
+            }
+
+            // Center Play/Pause overlay button: hidden during normal unpaused playback when OSD fades out
+            val showCenterPlayPause = !locked &&
+                !showLoadingOverlay &&
+                playerState != V1PlayerMachineState.FATAL_ERROR &&
+                centerHud == null &&
+                (osdVisible || !snapshot.playWhenReady)
+            if (showCenterPlayPause) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.50f))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .clickable {
+                            onTogglePlayback()
+                            bumpOsd()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (snapshot.playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                        contentDescription = if (snapshot.playWhenReady) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp),
                     )
                 }
             }
@@ -610,11 +633,11 @@ internal fun DualTrackPlayerScreen(
                             .align(Alignment.BottomCenter)
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)),
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
                                 ),
                             )
                             .navigationBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Row(
@@ -624,33 +647,30 @@ internal fun DualTrackPlayerScreen(
                         ) {
                             Text(
                                 text = formatDurationShort((activePosMs / 1000L).toInt()),
-                                color = Color.White,
-                                fontSize = 11.sp,
+                                color = Color.White.copy(alpha = 0.88f),
+                                fontSize = 10.sp,
                             )
-                            Slider(
-                                value = activePosMs.toFloat().coerceIn(0f, totalDurationMs.toFloat()),
-                                onValueChange = { next ->
+                            CompactSeekBar(
+                                positionMs = activePosMs,
+                                bufferedMs = snapshot.bufferedMs,
+                                durationMs = totalDurationMs,
+                                scrubbing = scrubbing,
+                                onScrub = { next ->
                                     scrubbing = true
-                                    scrubTargetMs = next.toLong()
+                                    scrubTargetMs = next
                                     bumpOsd()
                                 },
-                                onValueChangeFinished = {
-                                    onSeekTo(scrubTargetMs)
+                                onScrubFinished = { target ->
+                                    onSeekTo(target)
                                     scrubbing = false
                                     bumpOsd()
                                 },
-                                valueRange = 0f..totalDurationMs.toFloat(),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color(0xFF3B82F6),
-                                    activeTrackColor = Color(0xFF3B82F6),
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f),
-                                ),
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 text = formatDurationShort((totalDurationMs / 1000L).toInt()),
-                                color = Color.White.copy(alpha = 0.8f),
-                                fontSize = 11.sp,
+                                color = Color.White.copy(alpha = 0.68f),
+                                fontSize = 10.sp,
                             )
                         }
 
@@ -1001,4 +1021,97 @@ private fun formatTransferSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
     bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} KB/s"
     else -> ""
+}
+
+@Composable
+private fun CompactSeekBar(
+    positionMs: Long,
+    bufferedMs: Long,
+    durationMs: Long,
+    scrubbing: Boolean,
+    onScrub: (Long) -> Unit,
+    onScrubFinished: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val safeDur = durationMs.coerceAtLeast(1L).toFloat()
+    val playFraction = (positionMs.coerceIn(0L, durationMs).toFloat() / safeDur).coerceIn(0f, 1f)
+    val bufFraction = (bufferedMs.coerceIn(0L, durationMs).toFloat() / safeDur).coerceIn(playFraction, 1f)
+    var dragMs by remember { mutableLongStateOf(positionMs) }
+
+    Box(
+        modifier = modifier
+            .height(24.dp)
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    if (size.width > 0) {
+                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        val target = (frac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+                        onScrubFinished(target)
+                    }
+                }
+            }
+            .pointerInput(durationMs) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        if (size.width > 0) {
+                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            dragMs = (frac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+                            onScrub(dragMs)
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        if (size.width > 0) {
+                            val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            dragMs = (frac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+                            onScrub(dragMs)
+                        }
+                    },
+                    onDragEnd = { onScrubFinished(dragMs) },
+                    onDragCancel = { onScrubFinished(dragMs) },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.foundation.Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (scrubbing) 10.dp else 8.dp),
+        ) {
+            val trackH = if (scrubbing) 3.5.dp.toPx() else 2.2.dp.toPx()
+            val y = size.height / 2f
+            val thumbR = if (scrubbing) 5.5.dp.toPx() else 3.8.dp.toPx()
+            drawLine(
+                color = Color.White.copy(alpha = 0.22f),
+                start = Offset(0f, y),
+                end = Offset(size.width, y),
+                strokeWidth = trackH,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            )
+            if (bufFraction > 0f) {
+                drawLine(
+                    color = Color.White.copy(alpha = 0.36f),
+                    start = Offset(0f, y),
+                    end = Offset(size.width * bufFraction, y),
+                    strokeWidth = trackH,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                )
+            }
+            val playX = size.width * playFraction
+            if (playFraction > 0f) {
+                drawLine(
+                    color = Color(0xFF93C5FD),
+                    start = Offset(0f, y),
+                    end = Offset(playX, y),
+                    strokeWidth = trackH,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                )
+            }
+            drawCircle(
+                color = Color.White.copy(alpha = if (scrubbing) 1f else 0.9f),
+                radius = thumbR,
+                center = Offset(playX, y),
+            )
+        }
+    }
 }

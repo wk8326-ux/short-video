@@ -366,8 +366,13 @@ class DualTrackViewModel internal constructor(
 
     fun cycleSortMode() {
         val next = mutableState.value.sortMode.next()
-        mutableState.update { it.copy(sortMode = next) }
-        showToast("排序：${next.label}")
+        selectSortMode(next)
+    }
+
+    fun selectSortMode(mode: V1SortMode) {
+        if (mutableState.value.sortMode == mode) return
+        mutableState.update { it.copy(sortMode = mode) }
+        showToast("排序：${mode.label}")
         loadExplore()
     }
 

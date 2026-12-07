@@ -21,14 +21,16 @@ enum class V1MainTab(val label: String) {
 }
 
 enum class V1SortMode(val apiValue: String, val label: String) {
-    HOT("hot", "最热"),
-    RATING("rating", "高分"),
-    YEAR("year", "最新");
+    HOT("hot", "最新入库"),
+    RATING("rating", "按评分"),
+    YEAR("year", "按日期"),
+    TITLE("title", "按名称");
 
     fun next(): V1SortMode = when (this) {
         HOT -> RATING
         RATING -> YEAR
-        YEAR -> HOT
+        YEAR -> TITLE
+        TITLE -> HOT
     }
 }
 

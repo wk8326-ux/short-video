@@ -32,7 +32,11 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +48,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -75,7 +80,7 @@ data class PlayerSnapshot(
     val isReady: Boolean = false,
     val isEnded: Boolean = false,
     val downloadBytesPerSec: Long = 0L,
-    val bufferReadyPercent: Int = 0,
+    val bufferReadyPercent: Int = -1,
 )
 
 data class PlaybackEndedEvent(
@@ -148,6 +153,12 @@ internal fun playbackHttpClient(
     sessionCookie: () -> String?,
     backendUrl: HttpUrl = MediaApi.BASE_URL.toHttpUrl(),
 ): OkHttpClient = OkHttpClient.Builder()
+    .dispatcher(
+        Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        },
+    )
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .followRedirects(true)
@@ -375,6 +386,23 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val playbackPreferences = PlaybackPreferences(context.applicationContext)
     private val httpClient = playbackHttpClient({ playbackPreferences.sessionCookie })
     private val bandwidthTracker = RealtimeBandwidthTracker()
+    private val multiRangeChunkCache = MultiRangeChunkCache(maxChunks = 8)
+    private val multiRangeThreadId = AtomicInteger(1)
+    private val multiRangeExecutor: ExecutorService = Executors.newFixedThreadPool(
+        MultiRangeDataSource.DEFAULT_CONCURRENCY,
+        ThreadFactory { runnable ->
+            Thread(runnable, "multi-range-${multiRangeThreadId.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+    )
+    private val multiRangeDataSourceFactory = MultiRangeDataSource.Factory(
+        baseClient = httpClient,
+        userAgent = STREAM_USER_AGENT,
+        transferListener = bandwidthTracker,
+        chunkCache = multiRangeChunkCache,
+        executor = multiRangeExecutor,
+    )
     private val streamRedirectResolver = StreamRedirectResolver(httpClient, streamRedirectCache)
     private val upstreamFactory = ResolvingDataSource.Factory(
         OkHttpDataSource.Factory(httpClient)
@@ -509,8 +537,24 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             hasRenderedFirstReady = false
             prepareStartedAtMs = System.currentTimeMillis()
             bandwidthTracker.reset()
+            multiRangeChunkCache.clear()
             currentUseDiskCache = useDiskCache
             currentEntry = entry
+            mutableSnapshot.value = PlayerSnapshot(
+                mediaId = entry.id,
+                title = entry.title,
+                isAudio = entry.isAudio,
+                isPlaying = false,
+                playWhenReady = autoPlay,
+                isBuffering = true,
+                volume = mutableSnapshot.value.volume,
+                positionMs = resumePositionMs.coerceAtLeast(0L),
+                playbackSpeed = player.playbackParameters.speed,
+                isReady = false,
+                isEnded = false,
+                downloadBytesPerSec = 0L,
+                bufferReadyPercent = -1,
+            )
             queueEntries.clear()
             normalizedQueue.forEach { queueEntries[it.id] = it }
             val startIndex = normalizedQueue.indexOfFirst { it.id == entry.id }
@@ -529,10 +573,17 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                             )
                             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
                     } else {
-                        ResolvingDataSource.Factory(
+                        val isHlsStream = mediaMimeType(queued) == MimeTypes.APPLICATION_M3U8 ||
+                            StreamRedirectResolver.isHlsUrl(queued.playUrl)
+                        val directUpstreamFactory: DataSource.Factory = if (isHlsStream) {
                             OkHttpDataSource.Factory(httpClient)
                                 .setUserAgent(STREAM_USER_AGENT)
-                                .setTransferListener(bandwidthTracker),
+                                .setTransferListener(bandwidthTracker)
+                        } else {
+                            multiRangeDataSourceFactory
+                        }
+                        ResolvingDataSource.Factory(
+                            directUpstreamFactory,
                         ) { spec -> resolveDirectStreamDataSpec(spec, queued.requestHeaders) }
                     }
                     DefaultMediaSourceFactory(factory).createMediaSource(mediaItem(queued))
@@ -783,6 +834,8 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             activeCacheWriter = null
         }
         scope.cancel()
+        runCatching { multiRangeExecutor.shutdownNow() }
+        multiRangeChunkCache.clear()
         playbackIdentity.invalidateThen(player::release)
     }
 
@@ -932,13 +985,11 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         val targetBufferMs = if (hasRenderedFirstReady) REBUFFER_PLAYBACK_MS.toLong() else STARTUP_BUFFER_MS.toLong()
         val isBufferingNow = player.playbackState == Player.STATE_BUFFERING
         val speedBps = bandwidthTracker.bytesPerSecond()
-        val downloadedTotal = bandwidthTracker.transferredBytes()
         val readyPct = when {
             player.playbackState == Player.STATE_READY -> 100
-            !isBufferingNow && player.playbackState == Player.STATE_IDLE -> 0
-            aheadMs > 0L -> ((aheadMs * 100L) / targetBufferMs).toInt().coerceIn(5, 99)
-            downloadedTotal > 0L -> (5 + (downloadedTotal / (256L * 1024L)).toInt() * 5).coerceIn(5, 35)
-            else -> 0
+            !isBufferingNow && player.playbackState == Player.STATE_IDLE -> -1
+            aheadMs > 0L -> ((aheadMs * 100L) / targetBufferMs).toInt().coerceIn(1, 99)
+            else -> -1
         }
         mutableSnapshot.value = PlayerSnapshot(
             mediaId = entry?.id,

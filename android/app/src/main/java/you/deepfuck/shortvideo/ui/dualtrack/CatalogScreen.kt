@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,27 +27,34 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,7 +82,7 @@ import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1QualityFilter
 import you.deepfuck.shortvideo.data.V1SortMode
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun CatalogScreen(
     sources: List<V1MediaSource>,
@@ -96,7 +106,7 @@ internal fun CatalogScreen(
     onSelectCategory: (V1CatalogCategory) -> Unit,
     onOpenFolder: (String) -> Unit,
     onNavigateUpFolder: () -> Unit,
-    onCycleSort: () -> Unit,
+    onSelectSort: (V1SortMode) -> Unit,
     onToggleQuality: () -> Unit,
     onOpenHistory: () -> Unit,
     onRefresh: () -> Unit,
@@ -109,6 +119,19 @@ internal fun CatalogScreen(
         selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
     }
     var sourceMenuExpanded by remember { mutableStateOf(false) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var categoryJumpOpen by remember { mutableStateOf(false) }
+
+    val uniqueCategories = remember(categoryItems) {
+        categoryItems.distinctBy { "${it.id}:${it.name}" }
+    }
+    val categoryRowState = rememberLazyListState()
+    LaunchedEffect(selectedCategoryId, selectedCategory, uniqueCategories) {
+        val idx = uniqueCategories.indexOfFirst { it.id == selectedCategoryId && it.name == selectedCategory }
+        if (idx >= 0) {
+            categoryRowState.animateScrollToItem(idx)
+        }
+    }
 
     val gridState = rememberLazyGridState()
     LaunchedEffect(selectedSourceId, selectedCategoryId, selectedCategory, currentFolderPath) {
@@ -281,6 +304,89 @@ internal fun CatalogScreen(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+                Box {
+                    val filterOrSortActive = sortMode != V1SortMode.HOT || qualityFilter == V1QualityFilter.UHD_4K
+                    IconButton(onClick = { sortMenuExpanded = true }) {
+                        Icon(
+                            imageVector = Icons.Outlined.SwapVert,
+                            contentDescription = "排序与画质筛选",
+                            tint = if (filterOrSortActive) colors.accent else colors.textSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuExpanded,
+                        onDismissRequest = { sortMenuExpanded = false },
+                        modifier = Modifier.background(colors.bgCard),
+                    ) {
+                        V1SortMode.entries.forEach { mode ->
+                            val selected = sortMode == mode
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = mode.label,
+                                        color = if (selected) colors.accent else colors.textPrimary,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                trailingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    sortMenuExpanded = false
+                                    onSelectSort(mode)
+                                },
+                            )
+                        }
+                        HorizontalDivider(color = colors.borderSubtle)
+                        val uhdOnly = qualityFilter == V1QualityFilter.UHD_4K
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.HighQuality,
+                                        contentDescription = null,
+                                        tint = if (uhdOnly) colors.accent else colors.textSecondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "仅看 4K",
+                                        color = if (uhdOnly) colors.accent else colors.textPrimary,
+                                        fontWeight = if (uhdOnly) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                }
+                            },
+                            trailingIcon = if (uhdOnly) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Check,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                sortMenuExpanded = false
+                                onToggleQuality()
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -303,7 +409,7 @@ internal fun CatalogScreen(
                 }
             }
 
-            // Dynamic Category + Pure-icon Sort & Quality Filter Row
+            // Dynamic Category Row + Quick Category Jump Entry
             item(span = { GridItemSpan(3) }) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -311,11 +417,12 @@ internal fun CatalogScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     LazyRow(
+                        state = categoryRowState,
                         modifier = Modifier.weight(1f),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(
-                            categoryItems.distinctBy { "${it.id}:${it.name}" },
+                            uniqueCategories,
                             key = { "${it.id}:${it.name}" },
                         ) { category ->
                             val active = category.id == selectedCategoryId && category.name == selectedCategory
@@ -341,50 +448,23 @@ internal fun CatalogScreen(
                         }
                     }
 
-                    // Sort icon toggle
-                    val sortActive = sortMode != V1SortMode.HOT
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (sortActive) colors.accentSoft else colors.bgPanel)
-                            .border(
-                                1.dp,
-                                if (sortActive) colors.accentBorder else colors.borderSubtle,
-                                RoundedCornerShape(8.dp),
+                    if (uniqueCategories.size > 1) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.bgPanel)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                                .clickable { categoryJumpOpen = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.GridView,
+                                contentDescription = "全部栏目跳转",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(17.dp),
                             )
-                            .clickable(onClick = onCycleSort),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.SwapVert,
-                            contentDescription = "排序：${sortMode.label}",
-                            tint = if (sortActive) colors.accent else colors.textSecondary,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-
-                    // 4K quality icon toggle
-                    val qualityActive = qualityFilter == V1QualityFilter.UHD_4K
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (qualityActive) colors.accentSoft else colors.bgPanel)
-                            .border(
-                                1.dp,
-                                if (qualityActive) colors.accentBorder else colors.borderSubtle,
-                                RoundedCornerShape(8.dp),
-                            )
-                            .clickable(onClick = onToggleQuality),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.HighQuality,
-                            contentDescription = "画质筛选：${qualityFilter.label}",
-                            tint = if (qualityActive) colors.accent else colors.textSecondary,
-                            modifier = Modifier.size(17.dp),
-                        )
+                        }
                     }
                 }
             }
@@ -553,6 +633,65 @@ internal fun CatalogScreen(
                 }
             }
         }
+    }
+
+    if (categoryJumpOpen) {
+        AlertDialog(
+            onDismissRequest = { categoryJumpOpen = false },
+            containerColor = colors.bgCard,
+            title = {
+                Text(
+                    text = "全部栏目 (${uniqueCategories.size})",
+                    color = colors.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        uniqueCategories.forEach { category ->
+                            val active = category.id == selectedCategoryId && category.name == selectedCategory
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) colors.accent else colors.bgPanel)
+                                    .border(
+                                        1.dp,
+                                        if (active) colors.accent else colors.borderSubtle,
+                                        RoundedCornerShape(8.dp),
+                                    )
+                                    .clickable {
+                                        categoryJumpOpen = false
+                                        onSelectCategory(category)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = category.name,
+                                    color = if (active) colors.textOnAccent else colors.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { categoryJumpOpen = false }) {
+                    Text("关闭", color = colors.textSecondary)
+                }
+            },
+        )
     }
 }
 
