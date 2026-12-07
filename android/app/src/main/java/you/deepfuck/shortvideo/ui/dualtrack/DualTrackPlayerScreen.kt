@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Color as AndroidColor
 import android.view.Window
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -104,6 +106,7 @@ import kotlinx.coroutines.delay
 import you.deepfuck.shortvideo.DualTrackFallbackNotice
 import you.deepfuck.shortvideo.data.V1AspectMode
 import you.deepfuck.shortvideo.data.V1AudioTrack
+import you.deepfuck.shortvideo.data.V1SubtitleTrack
 import you.deepfuck.shortvideo.data.V1DrawerMode
 import you.deepfuck.shortvideo.data.V1MediaDetail
 import you.deepfuck.shortvideo.data.V1MediaRoute
@@ -124,6 +127,7 @@ internal fun DualTrackPlayerScreen(
     episode: Int,
     activeRoute: V1MediaRoute?,
     playInfo: V1PlayInfo?,
+    hasSubtitles: Boolean = false,
     isFavorite: Boolean,
     aspectMode: V1AspectMode,
     fullscreen: Boolean,
@@ -155,7 +159,16 @@ internal fun DualTrackPlayerScreen(
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var brightness by remember(window) { mutableFloatStateOf(currentWindowBrightness(window)) }
     var longPressSpeedActive by remember { mutableStateOf(false) }
+    var longPressBoostSpeed by remember { mutableFloatStateOf(2.0f) }
     var restoreSpeed by remember { mutableFloatStateOf(1.0f) }
+
+    DisposableEffect(window) {
+        onDispose {
+            window?.attributes = window?.attributes?.apply {
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
+        }
+    }
 
     var scrubbing by remember { mutableStateOf(false) }
     var scrubTargetMs by remember { mutableLongStateOf(0L) }
@@ -250,9 +263,12 @@ internal fun DualTrackPlayerScreen(
                             },
                             onLongPress = {
                                 if (currentLocked) return@detectTapGestures
-                                restoreSpeed = currentSnapshot.playbackSpeed.takeIf { it in 0.5f..1.8f } ?: 1.0f
+                                val baseSpeed = currentSnapshot.playbackSpeed.coerceIn(0.5f, 3.0f)
+                                restoreSpeed = baseSpeed
+                                val targetBoost = if (baseSpeed >= 1.95f) 3.0f else 2.0f
+                                longPressBoostSpeed = targetBoost
                                 longPressSpeedActive = true
-                                onSetSpeed(2.0f)
+                                onSetSpeed(targetBoost)
                             },
                             onPress = {
                                 tryAwaitRelease()
@@ -351,7 +367,7 @@ internal fun DualTrackPlayerScreen(
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = "2.0x 快进播放中",
+                        text = "${longPressBoostSpeed}x 快进播放中",
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -711,6 +727,17 @@ internal fun DualTrackPlayerScreen(
                                         .clickable { onSetSpeed(nextSpeed); bumpOsd() }
                                         .padding(horizontal = 8.dp, vertical = 6.dp),
                                 )
+                                if (hasSubtitles) {
+                                    Text(
+                                        text = "字幕",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { onOpenDrawer(V1DrawerMode.SUBTITLES); bumpOsd() }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    )
+                                }
                                 Text(
                                     text = "线路",
                                     color = Color.White,
@@ -788,12 +815,16 @@ internal fun ContextDrawerSheet(
     selectedRouteId: String?,
     currentEpisode: Int,
     audioTracks: List<V1AudioTrack>,
+    subtitleTracks: List<V1SubtitleTrack> = emptyList(),
     aspectMode: V1AspectMode,
     currentSpeed: Float,
     onDismiss: () -> Unit,
     onSelectRoute: (String) -> Unit,
     onSelectEpisode: (Int) -> Unit,
     onSelectAudioTrack: (Int, Int) -> Unit,
+    onSelectSubtitleTrack: (Int, Int) -> Unit = { _, _ -> },
+    onDisableSubtitles: () -> Unit = {},
+    onOpenSubDrawer: (V1DrawerMode) -> Unit = {},
     onCycleAspect: () -> Unit,
     onSetSpeed: (Float) -> Unit,
 ) {
@@ -818,6 +849,7 @@ internal fun ContextDrawerSheet(
                     V1DrawerMode.ROUTES -> "切换播放线路"
                     V1DrawerMode.EPISODES -> "选择剧集"
                     V1DrawerMode.AUDIO_TRACKS -> "音轨选择"
+                    V1DrawerMode.SUBTITLES -> "字幕选择"
                     V1DrawerMode.SETTINGS -> "播放设置"
                 },
                 color = colors.textPrimary,
@@ -927,7 +959,94 @@ internal fun ContextDrawerSheet(
                         }
                     }
                 }
+                V1DrawerMode.SUBTITLES -> {
+                    val noneSelected = subtitleTracks.none { it.selected }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (noneSelected) colors.accentSoft else colors.bgPanel)
+                            .clickable(onClick = onDisableSubtitles)
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "关闭字幕",
+                            color = if (noneSelected) colors.accent else colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (noneSelected) {
+                            Text("当前", color = colors.accent, fontSize = 11.sp)
+                        }
+                    }
+                    if (subtitleTracks.isEmpty()) {
+                        Text("当前媒体未检测到内封字幕轨", color = colors.textSecondary, fontSize = 12.sp)
+                    } else {
+                        subtitleTracks.forEach { track ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (track.selected) colors.accentSoft else colors.bgPanel)
+                                    .clickable { onSelectSubtitleTrack(track.groupIndex, track.trackIndex) }
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = track.label,
+                                    color = if (track.selected) colors.accent else colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (track.selected) {
+                                    Text("当前", color = colors.accent, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
                 V1DrawerMode.SETTINGS -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.bgPanel)
+                            .clickable { onOpenSubDrawer(V1DrawerMode.SUBTITLES) }
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Subtitles, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                            Text("字幕轨道", color = colors.textPrimary, fontSize = 13.sp)
+                        }
+                        val activeSubLabel = subtitleTracks.firstOrNull { it.selected }?.label
+                            ?: if (subtitleTracks.isEmpty()) "无字幕" else "已关闭"
+                        Text(activeSubLabel, color = colors.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.bgPanel)
+                            .clickable { onOpenSubDrawer(V1DrawerMode.AUDIO_TRACKS) }
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Audiotrack, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                            Text("音轨选择", color = colors.textPrimary, fontSize = 13.sp)
+                        }
+                        val activeAudioLabel = audioTracks.firstOrNull { it.selected }?.label ?: "默认音轨"
+                        Text(activeAudioLabel, color = colors.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

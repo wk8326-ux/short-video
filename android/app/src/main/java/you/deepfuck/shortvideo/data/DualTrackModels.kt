@@ -82,6 +82,7 @@ enum class V1DrawerMode {
     ROUTES,
     EPISODES,
     AUDIO_TRACKS,
+    SUBTITLES,
     SETTINGS,
 }
 
@@ -549,6 +550,14 @@ data class V1SearchResponse(
 }
 
 data class V1AudioTrack(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val language: String,
+    val selected: Boolean,
+)
+
+data class V1SubtitleTrack(
     val groupIndex: Int,
     val trackIndex: Int,
     val label: String,

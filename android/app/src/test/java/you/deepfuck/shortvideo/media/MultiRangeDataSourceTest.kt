@@ -621,14 +621,16 @@ class MultiRangeDataSourceTest {
         val url = server.url("/prewarm-head.mkv").toString()
         factory.prewarmHotHead(url)
 
-        // Wait briefly for chunks 0..3 background tasks to complete
+        // Wait briefly for chunks 0..3 + tail chunk background tasks to complete
+        val tailIdx = (payload.size - 1L) / (16L * 1024L)
+        val expectedChunks = listOf(0L, 1L, 2L, 3L, tailIdx).distinct()
         val deadline = System.currentTimeMillis() + 2000L
         while (System.currentTimeMillis() < deadline &&
-            (0L..3L).any { chunkCache.get(url, it) == null }
+            expectedChunks.any { chunkCache.get(url, it) == null }
         ) {
             Thread.sleep(15L)
         }
-        assertEquals(4, hits.get())
+        assertEquals(expectedChunks.size, hits.get())
 
         // Opening and reading hot head (0..64 KiB) hits cache with ZERO additional network calls
         val hitsAfterPrewarm = hits.get()

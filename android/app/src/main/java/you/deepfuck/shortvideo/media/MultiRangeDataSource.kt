@@ -416,6 +416,36 @@ internal class MultiRangeDataSource(
                         else -> Unit
                     }
                 }
+
+                // Also prewarm the final 512 KiB tail chunk (MKV Cues / MP4 moov) so startup_tail_seek hits memory
+                val tailIdx = (totalLen - 1L) / chunkSizeBytes
+                if (tailIdx > maxHotIdx) {
+                    val tailStart = tailIdx * chunkSizeBytes
+                    val tailExpected = minOf(chunkSizeBytes.toLong(), totalLen - tailStart).toInt()
+                    when (val lookup = chunkCache.acquireHotChunkOrCached(url, tailIdx, tailExpected)) {
+                        is HotChunkLookup.InFlight -> if (lookup.isCreator) {
+                            val tailReq = buildStaticRangeRequest(url, headers, userAgent, tailStart, tailStart + tailExpected - 1L)
+                            val tailCall = parallelHttpClient.newCall(tailReq)
+                            lookup.chunk.call = tailCall
+                            val ds = createDataSource()
+                            val tailSpec = baseSpec.buildUpon().setPosition(tailStart).setLength(tailExpected.toLong()).build()
+                            executor.execute {
+                                ds.pumpResponseIntoBuffer(
+                                    url = url,
+                                    chunkIdx = tailIdx,
+                                    call = tailCall,
+                                    existingResponse = null,
+                                    expectedBytes = tailExpected,
+                                    chunkBuf = lookup.chunk.buffer,
+                                    chunkDataSpec = tailSpec,
+                                    sharedEntry = lookup.chunk,
+                                    reportBandwidth = false,
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
             } catch (_: Throwable) {
                 resp?.close()
             }

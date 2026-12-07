@@ -38,6 +38,7 @@ import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.data.V1AlistFolderTile
 import you.deepfuck.shortvideo.data.V1AspectMode
 import you.deepfuck.shortvideo.data.V1AudioTrack
+import you.deepfuck.shortvideo.data.V1SubtitleTrack
 import you.deepfuck.shortvideo.data.V1CatalogCategory
 import you.deepfuck.shortvideo.data.V1DrawerMode
 import you.deepfuck.shortvideo.data.V1FavoriteRecord
@@ -120,6 +121,7 @@ data class DualTrackUiState(
     val drawerMode: V1DrawerMode? = null,
     val fallbackNotice: DualTrackFallbackNotice? = null,
     val audioTracks: List<V1AudioTrack> = emptyList(),
+    val subtitleTracks: List<V1SubtitleTrack> = emptyList(),
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val toastMessage: String? = null,
 )
@@ -187,6 +189,8 @@ class DualTrackViewModel internal constructor(
     private var detailJob: Job? = null
     private var prewarmKey: String? = null
     private var prewarmDeferred: Deferred<V1PlayInfo?>? = null
+    private var prewarmStreamJob: Job? = null
+    private var lastNextEpPrewarmKey: String? = null
     private var playJob: Job? = null
     private var fallbackUndoJob: Job? = null
     private var toastJob: Job? = null
@@ -209,6 +213,7 @@ class DualTrackViewModel internal constructor(
 
     override fun onCleared() {
         prewarmDeferred?.cancel()
+        prewarmStreamJob?.cancel()
         playback.setOnPlaybackEndedListener(null)
         super.onCleared()
     }
@@ -223,8 +228,28 @@ class DualTrackViewModel internal constructor(
                 if (!current.playerOpen) return@collect
 
                 val tracks = playback.audioTracks()
-                if (tracks != current.audioTracks) {
-                    mutableState.update { it.copy(audioTracks = tracks) }
+                val subTracks = playback.subtitleTracks()
+                if (tracks != current.audioTracks || subTracks != current.subtitleTracks) {
+                    mutableState.update { it.copy(audioTracks = tracks, subtitleTracks = subTracks) }
+                }
+
+                // Silently prewarm next episode during the final 60s of an episode for instant transitions
+                if (snap.isPlaying && snap.durationMs > 120_000L) {
+                    val remainingMs = snap.durationMs - snap.positionMs
+                    val detailNow = current.detail
+                    val activeRoute = detailNow?.routes?.firstOrNull { it.routeId == current.selectedRouteId }
+                    if (detailNow != null && activeRoute != null &&
+                        (activeRoute.isEmbyTrack || activeRoute.isAlistTrack) &&
+                        remainingMs in 1L..60_000L &&
+                        current.playerEpisode < activeRoute.episodes.size
+                    ) {
+                        val nextEp = current.playerEpisode + 1
+                        val nextKey = "${detailNow.item.id}|${activeRoute.routeId}|$nextEp"
+                        if (lastNextEpPrewarmKey != nextKey) {
+                            lastNextEpPrewarmKey = nextKey
+                            prewarmPlayback(detailNow, activeRoute.routeId, nextEp)
+                        }
+                    }
                 }
 
                 val err = snap.error
@@ -703,6 +728,8 @@ class DualTrackViewModel internal constructor(
     private fun cancelPrewarm() {
         prewarmDeferred?.cancel()
         prewarmDeferred = null
+        prewarmStreamJob?.cancel()
+        prewarmStreamJob = null
         prewarmKey = null
     }
 
@@ -738,6 +765,7 @@ class DualTrackViewModel internal constructor(
         val newKey = "${detail.item.id}|${targetRoute.routeId}|$safeEp"
         if (newKey == prewarmKey && prewarmDeferred?.isActive == true) return
         prewarmDeferred?.cancel()
+        prewarmStreamJob?.cancel()
         prewarmKey = newKey
         prewarmDeferred = viewModelScope.async(Dispatchers.IO) {
             runCatching {
@@ -746,11 +774,16 @@ class DualTrackViewModel internal constructor(
                     routeId = targetRoute.routeId,
                     episode = safeEp,
                 )
-                playback.prewarmStreamUrl(
-                    url = info.mediaUrl,
-                    headers = info.playbackHeaders,
-                    isHls = info.isHls,
-                )
+                // Fire-and-forget 302 + hot-head/tail prewarm in background so Play click never blocks on it
+                prewarmStreamJob = viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        playback.prewarmStreamUrl(
+                            url = info.mediaUrl,
+                            headers = info.playbackHeaders,
+                            isHls = info.isHls,
+                        )
+                    }
+                }
                 info
             }.getOrNull()
         }
@@ -983,14 +1016,35 @@ class DualTrackViewModel internal constructor(
     }
 
     fun openDrawer(mode: V1DrawerMode?) {
-        val tracks = if (mode == V1DrawerMode.AUDIO_TRACKS) playback.audioTracks() else mutableState.value.audioTracks
-        mutableState.update { it.copy(drawerMode = mode, audioTracks = tracks) }
+        val tracks = if (mode == V1DrawerMode.AUDIO_TRACKS || mode == V1DrawerMode.SETTINGS) {
+            playback.audioTracks()
+        } else {
+            mutableState.value.audioTracks
+        }
+        val subTracks = if (mode == V1DrawerMode.SUBTITLES || mode == V1DrawerMode.SETTINGS) {
+            playback.subtitleTracks()
+        } else {
+            mutableState.value.subtitleTracks
+        }
+        mutableState.update { it.copy(drawerMode = mode, audioTracks = tracks, subtitleTracks = subTracks) }
     }
 
     fun selectAudioTrack(groupIndex: Int, trackIndex: Int) {
         playback.selectAudioTrack(groupIndex, trackIndex)
         mutableState.update { it.copy(audioTracks = playback.audioTracks(), drawerMode = null) }
         showToast("音轨已切换")
+    }
+
+    fun selectSubtitleTrack(groupIndex: Int, trackIndex: Int) {
+        playback.selectSubtitleTrack(groupIndex, trackIndex)
+        mutableState.update { it.copy(subtitleTracks = playback.subtitleTracks(), drawerMode = null) }
+        showToast("字幕已切换")
+    }
+
+    fun disableSubtitles() {
+        playback.disableSubtitles()
+        mutableState.update { it.copy(subtitleTracks = playback.subtitleTracks(), drawerMode = null) }
+        showToast("已关闭字幕")
     }
 
     fun closePlayer() {

@@ -64,6 +64,7 @@ import you.deepfuck.shortvideo.data.MediaEntry
 import you.deepfuck.shortvideo.data.MediaSurface
 import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.data.V1AudioTrack
+import you.deepfuck.shortvideo.data.V1SubtitleTrack
 import you.deepfuck.shortvideo.logging.AppLogStore
 
 data class PlayerSnapshot(
@@ -859,6 +860,54 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             player.trackSelectionParameters = builder.build()
             publish()
         }.onFailure { logs.error("player_audio_track_failed", "group=$groupIndex track=$trackIndex", it) }
+    }
+
+    fun subtitleTracks(): List<V1SubtitleTrack> = buildList {
+        val textDisabled = C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes
+        val groups = player.currentTracks.groups
+        for (groupIndex in groups.indices) {
+            val group = groups[groupIndex]
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (trackIndex in 0 until group.length) {
+                val format = group.getTrackFormat(trackIndex)
+                val label = format.label?.takeIf { it.isNotBlank() }
+                    ?: format.language?.takeIf { it.isNotBlank() && it != "und" }
+                    ?: "字幕 ${size + 1}"
+                add(
+                    V1SubtitleTrack(
+                        groupIndex = groupIndex,
+                        trackIndex = trackIndex,
+                        label = label,
+                        language = format.language.orEmpty(),
+                        selected = !textDisabled && group.isTrackSelected(trackIndex),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun selectSubtitleTrack(groupIndex: Int, trackIndex: Int) {
+        val groups = player.currentTracks.groups
+        val group = groups.getOrNull(groupIndex) ?: return
+        if (group.type != C.TRACK_TYPE_TEXT || trackIndex !in 0 until group.length) return
+        runCatching {
+            val builder = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+            player.trackSelectionParameters = builder.build()
+            publish()
+        }.onFailure { logs.error("player_subtitle_track_failed", "group=$groupIndex track=$trackIndex", it) }
+    }
+
+    fun disableSubtitles() {
+        runCatching {
+            val builder = player.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            player.trackSelectionParameters = builder.build()
+            publish()
+        }.onFailure { logs.error("player_subtitle_disable_failed", "disable", it) }
     }
 
     fun clearDiskCache() {
