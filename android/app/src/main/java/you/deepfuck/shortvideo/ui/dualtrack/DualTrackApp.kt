@@ -68,6 +68,8 @@ internal fun DualTrackApp(
     var pendingClearHistory by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteSource by remember { mutableStateOf<V1MediaSource?>(null) }
     var runtimeLogsDialogOpen by remember { mutableStateOf(false) }
+    var backupDialogOpen by remember { mutableStateOf(false) }
+    var backupExportJson by remember { mutableStateOf("") }
     var runtimeLogsText by remember { mutableStateOf("") }
 
     DualTrackTheme(mode = state.theme) {
@@ -182,6 +184,10 @@ internal fun DualTrackApp(
                                 onOpenRuntimeLogs = {
                                     runtimeLogsText = viewModel.readRuntimeLogs()
                                     runtimeLogsDialogOpen = true
+                                },
+                                onOpenBackup = {
+                                    backupExportJson = viewModel.exportFullBackupJson()
+                                    backupDialogOpen = true
                                 },
                             )
                         }
@@ -400,6 +406,19 @@ internal fun DualTrackApp(
                             viewModel.deleteSource(target.id)
                         },
                         onDismiss = { pendingDeleteSource = null },
+                    )
+                }
+
+                if (backupDialogOpen) {
+                    FullBackupDialog(
+                        exportedJson = backupExportJson,
+                        onDismiss = { backupDialogOpen = false },
+                        onToast = viewModel::showToast,
+                        onImport = { raw ->
+                            viewModel.importFullBackupJson(raw) {
+                                backupDialogOpen = false
+                            }
+                        },
                     )
                 }
 

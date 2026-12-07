@@ -1469,7 +1469,7 @@ internal class MultiRangeDataSource(
 
     companion object {
         const val DEFAULT_CHUNK_SIZE_BYTES = 512 * 1024 // 512 KiB cache slots
-        const val DEFAULT_CONCURRENCY = 8
+        const val DEFAULT_CONCURRENCY = 6
         const val DEFAULT_MIN_PARALLEL_FILE_BYTES = 10L * 1024L * 1024L
         const val HOT_HEAD_MAX_CHUNK_IDX = 3L
         const val STEADY_COALESCE_CHUNKS = 4

@@ -546,6 +546,94 @@ class LocalDualTrackStore(
         writeObject(historyFile, JSONObject().put("items", JSONArray()))
     }
 
+    fun exportBackupObject(tvBoxConfigJson: JSONObject?): JSONObject = synchronized(lock) {
+        JSONObject()
+            .put("schema", "mediavault-backup-v1")
+            .put("exported_at", System.currentTimeMillis())
+            .put("emby_sources", JSONArray().apply { readEmbySourcesLocked().forEach { put(it.toJson()) } })
+            .put("alist_sources", JSONArray().apply { readAlistSourcesLocked().forEach { put(it.toJson()) } })
+            .put("tvbox_config", tvBoxConfigJson ?: JSONObject.NULL)
+            .put("favorites", JSONArray().apply { listFavorites().forEach { put(favoriteToJson(it)) } })
+            .put("history", JSONArray().apply { listHistory().forEach { put(historyToJson(it)) } })
+    }
+
+    data class BackupImportCounts(
+        val embyCount: Int,
+        val alistCount: Int,
+        val favoritesCount: Int,
+        val historyCount: Int,
+    )
+
+    fun importBackupObject(rootObj: JSONObject): BackupImportCounts = synchronized(lock) {
+        var embyAdded = 0
+        rootObj.optJSONArray("emby_sources")?.let { arr ->
+            val current = readEmbySourcesLocked().toMutableList()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val parsed = runCatching { LocalEmbySource.fromJson(obj) }.getOrNull() ?: continue
+                val idx = current.indexOfFirst { it.id == parsed.id }
+                if (idx >= 0) current[idx] = parsed else current.add(parsed)
+                embyAdded += 1
+            }
+            writeEmbySourcesLocked(current)
+        }
+
+        var alistAdded = 0
+        rootObj.optJSONArray("alist_sources")?.let { arr ->
+            val current = readAlistSourcesLocked().toMutableList()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val parsed = runCatching { LocalAlistSource.fromJson(obj) }.getOrNull() ?: continue
+                val idx = current.indexOfFirst { it.id == parsed.id }
+                if (idx >= 0) current[idx] = parsed else current.add(parsed)
+                alistAdded += 1
+            }
+            writeAlistSourcesLocked(current)
+        }
+
+        var favAdded = 0
+        rootObj.optJSONArray("favorites")?.let { arr ->
+            val current = listFavorites().associateBy { it.itemId }.toMutableMap()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val fav = runCatching { V1FavoriteRecord.fromJson(obj) }.getOrNull() ?: continue
+                current[fav.itemId] = fav
+                favAdded += 1
+            }
+            val merged = current.values.sortedByDescending { it.createdAt }
+            writeObject(
+                favoritesFile,
+                JSONObject().put("items", JSONArray().apply { merged.forEach { put(favoriteToJson(it)) } }),
+            )
+        }
+
+        var histAdded = 0
+        rootObj.optJSONArray("history")?.let { arr ->
+            val current = listHistory().associateBy { it.itemId }.toMutableMap()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rec = runCatching { V1WatchHistoryRecord.fromJson(obj) }.getOrNull() ?: continue
+                val existing = current[rec.itemId]
+                if (existing == null || rec.updatedAt >= existing.updatedAt) {
+                    current[rec.itemId] = rec
+                }
+                histAdded += 1
+            }
+            val merged = current.values.sortedByDescending { it.updatedAt }.take(MAX_HISTORY_RECORDS)
+            writeObject(
+                historyFile,
+                JSONObject().put("items", JSONArray().apply { merged.forEach { put(historyToJson(it)) } }),
+            )
+        }
+
+        BackupImportCounts(
+            embyCount = embyAdded,
+            alistCount = alistAdded,
+            favoritesCount = favAdded,
+            historyCount = histAdded,
+        )
+    }
+
     // ===== Internal Helpers =====
 
     private fun readAlistSourcesLocked(): List<LocalAlistSource> {

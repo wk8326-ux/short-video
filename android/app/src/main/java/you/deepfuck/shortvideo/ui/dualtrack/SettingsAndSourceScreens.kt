@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CleaningServices
@@ -93,6 +94,7 @@ internal fun SettingsScreen(
     onCheckUpdate: () -> Unit,
     onClearCaches: () -> Unit,
     onOpenRuntimeLogs: () -> Unit,
+    onOpenBackup: () -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
 
@@ -266,6 +268,13 @@ internal fun SettingsScreen(
                         title = "清除本地缓存",
                         subtitle = "清理本地片源索引、Media3 视频分段与封面缓存",
                         onClick = onClearCaches,
+                    )
+                    HorizontalDivider(color = colors.borderSubtle)
+                    SettingsActionRow(
+                        icon = Icons.Outlined.Backup,
+                        title = "全量配置备份与恢复",
+                        subtitle = "一键导出/导入全部片源、收藏与观看历史",
+                        onClick = onOpenBackup,
                     )
                     HorizontalDivider(color = colors.borderSubtle)
                     SettingsActionRow(
@@ -1041,6 +1050,74 @@ internal fun RuntimeLogsDialog(
                 ) {
                     Text("复制")
                 }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = colors.textSecondary)
+            }
+        },
+    )
+}
+
+
+@Composable
+internal fun FullBackupDialog(
+    exportedJson: String,
+    onDismiss: () -> Unit,
+    onToast: (String) -> Unit,
+    onImport: (String) -> Unit,
+) {
+    val colors = LocalDualTrackColors.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    var importText by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        title = {
+            Text(
+                text = "全量配置备份与恢复",
+                color = colors.textPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "备份包含全部 Emby / AList / TVBox 片源、收藏夹与观看历史（含凭据，请妥善保管）。",
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                )
+                Button(
+                    onClick = {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(exportedJson))
+                        onToast("已复制全量备份 JSON")
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("一键复制全量备份 JSON", fontSize = 13.sp)
+                }
+                OutlinedTextField(
+                    value = importText,
+                    onValueChange = { importText = it },
+                    label = { Text("粘贴备份 JSON 以恢复", fontSize = 12.sp) },
+                    minLines = 3,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onImport(importText) },
+                enabled = importText.isNotBlank(),
+            ) {
+                Text("导入恢复", color = colors.accent)
             }
         },
         dismissButton = {

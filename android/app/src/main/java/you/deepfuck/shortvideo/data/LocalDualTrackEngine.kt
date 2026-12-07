@@ -8,6 +8,7 @@ import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -40,12 +41,58 @@ class LocalDualTrackEngine(
         .callTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
-    private val aggregatedRecords = ConcurrentHashMap<String, AggregatedRecord>()
+    private class BoundedTtlCache<K : Any, V : Any>(
+        private val maxEntries: Int,
+        private val ttlMs: Long,
+        private val clockMs: () -> Long,
+    ) {
+        private data class Entry<V>(val value: V, val savedAtMs: Long)
+        private val lock = Any()
+        private val map = object : LinkedHashMap<K, Entry<V>>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, Entry<V>>): Boolean =
+                size > maxEntries
+        }
+
+        operator fun get(key: K): V? = synchronized(lock) {
+            val entry = map[key] ?: return@synchronized null
+            if (ttlMs > 0L && clockMs() - entry.savedAtMs > ttlMs) {
+                map.remove(key)
+                return@synchronized null
+            }
+            entry.value
+        }
+
+        operator fun set(key: K, value: V) {
+            synchronized(lock) {
+                map[key] = Entry(value, clockMs())
+            }
+        }
+
+        fun putAll(entries: Map<K, V>) {
+            if (entries.isEmpty()) return
+            val now = clockMs()
+            synchronized(lock) {
+                entries.forEach { (k, v) -> map[k] = Entry(v, now) }
+            }
+        }
+
+        val values: List<V>
+            get() = synchronized(lock) {
+                val now = clockMs()
+                map.values.mapNotNull { entry ->
+                    if (ttlMs > 0L && now - entry.savedAtMs > ttlMs) null else entry.value
+                }
+            }
+
+        fun clear() = synchronized(lock) { map.clear() }
+    }
+
+    private val aggregatedRecords = BoundedTtlCache<String, AggregatedRecord>(maxEntries = 600, ttlMs = 30L * 60_000L, clockMs = nowMs)
     private val alistExploreCache = ConcurrentHashMap<String, CachedAlistGroups>()
     private val alistCategoriesCache = ConcurrentHashMap<String, CachedAlistCategories>()
     private val embyCategoriesCache = ConcurrentHashMap<String, CachedAlistCategories>()
     private val tvBoxCategoriesCache = ConcurrentHashMap<String, List<TvBoxCategory>>()
-    private val detailCache = ConcurrentHashMap<String, V1MediaDetail>()
+    private val detailCache = BoundedTtlCache<String, V1MediaDetail>(maxEntries = 120, ttlMs = 15L * 60_000L, clockMs = nowMs)
 
     // ===== Source Management =====
 
@@ -935,6 +982,17 @@ class LocalDualTrackEngine(
     fun search(
         query: String,
         sourceFilter: V1SourceFilter = V1SourceFilter.ALL,
+    ): V1SearchResponse = searchStreaming(query, sourceFilter, onPartial = null)
+
+    /**
+     * Streams aggregated search results incrementally as each source responds via
+     * ExecutorCompletionService so fast Emby/AList sources render immediately without waiting
+     * for slow TVBox sites.
+     */
+    fun searchStreaming(
+        query: String,
+        sourceFilter: V1SourceFilter = V1SourceFilter.ALL,
+        onPartial: ((V1SearchResponse) -> Unit)? = null,
     ): V1SearchResponse {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) {
@@ -967,38 +1025,65 @@ class LocalDualTrackEngine(
         var completed = 0
         var failed = 0
         val pool = Executors.newFixedThreadPool(minOf(6, queried))
+        val completion = ExecutorCompletionService<List<SourceCandidate>>(pool)
         try {
-            val futures = buildList<Future<List<SourceCandidate>>> {
-                embyTargets.forEach { src ->
-                    add(pool.submit(Callable<List<SourceCandidate>> {
-                        embyClient.searchItems(src, cleanQuery).map { m -> SourceCandidate.Emby(src, m) }
-                    }))
-                }
-                alistTargets.forEach { src ->
-                    add(pool.submit(Callable<List<SourceCandidate>> {
-                        alistClient.searchMedia(src, cleanQuery).map { g -> SourceCandidate.Alist(src, g) }
-                    }))
-                }
-                tvBoxTargets.forEach { site ->
-                    add(pool.submit(Callable<List<SourceCandidate>> {
-                        val page = tvBoxRepository.search(site.id, cleanQuery, page = 1)
-                        page.items.map { movie ->
-                            SourceCandidate.TvBox(
-                                site = site,
-                                movie = movie,
-                                sourceQuality = healthMap[site.id]?.quality ?: "自动",
-                            )
-                        }
-                    }))
+            embyTargets.forEach { src ->
+                completion.submit {
+                    embyClient.searchItems(src, cleanQuery).map { m -> SourceCandidate.Emby(src, m) }
                 }
             }
+            alistTargets.forEach { src ->
+                completion.submit {
+                    alistClient.searchMedia(src, cleanQuery).map { g -> SourceCandidate.Alist(src, g) }
+                }
+            }
+            tvBoxTargets.forEach { site ->
+                completion.submit {
+                    val page = tvBoxRepository.search(site.id, cleanQuery, page = 1)
+                    page.items.map { movie ->
+                        SourceCandidate.TvBox(
+                            site = site,
+                            movie = movie,
+                            sourceQuality = healthMap[site.id]?.quality ?: "自动",
+                        )
+                    }
+                }
+            }
+
             val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(SEARCH_TIMEOUT_SECONDS)
-            for (future in futures) {
-                val remainingNs = (deadlineNs - System.nanoTime()).coerceAtLeast(1L)
-                val result = runCatching { future.get(remainingNs, TimeUnit.NANOSECONDS) }
+            var received = 0
+            while (received < queried) {
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) {
+                    failed += (queried - received)
+                    break
+                }
+                val finished = runCatching { completion.poll(remainingNs, TimeUnit.NANOSECONDS) }.getOrNull()
+                if (finished == null) {
+                    failed += (queried - received)
+                    break
+                }
+                received += 1
+                val result = runCatching { finished.get() }
                 if (result.isSuccess) {
                     completed += 1
-                    candidates.addAll(result.getOrDefault(emptyList()))
+                    val batch = result.getOrDefault(emptyList())
+                    if (batch.isNotEmpty()) {
+                        candidates.addAll(batch)
+                        if (onPartial != null) {
+                            val partialAgg = aggregateCandidates(candidates)
+                            partialAgg.forEach { rec -> aggregatedRecords[rec.item.id] = rec }
+                            onPartial(
+                                V1SearchResponse(
+                                    query = cleanQuery,
+                                    items = partialAgg.map { it.item },
+                                    sourcesQueried = queried,
+                                    sourcesCompleted = completed,
+                                    sourcesFailed = failed,
+                                ),
+                            )
+                        }
+                    }
                 } else {
                     failed += 1
                 }
@@ -1236,8 +1321,8 @@ class LocalDualTrackEngine(
         return resolvedDetail
     }
 
-    private val tvBoxRouteBindings = ConcurrentHashMap<String, TvBoxRouteBinding>()
-    private val embyRouteBindings = ConcurrentHashMap<String, EmbyRouteBinding>()
+    private val tvBoxRouteBindings = BoundedTtlCache<String, TvBoxRouteBinding>(maxEntries = 240, ttlMs = 30L * 60_000L, clockMs = nowMs)
+    private val embyRouteBindings = BoundedTtlCache<String, EmbyRouteBinding>(maxEntries = 240, ttlMs = 30L * 60_000L, clockMs = nowMs)
     private val activeEmbyMediaSourceByRouteEp = ConcurrentHashMap<String, String>()
     private val playInfoCache = ConcurrentHashMap<String, CachedPlayInfo>()
 
@@ -1464,6 +1549,35 @@ class LocalDualTrackEngine(
         }
         .crossfade(180)
         .build()
+
+    fun exportFullBackup(): String {
+        val tvBoxJson = tvBoxRepository.config()?.let { TvBoxConfigCodec.encode(it) }
+        return store.exportBackupObject(tvBoxJson).toString(2)
+    }
+
+    fun importFullBackup(rawJson: String): String {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) throw IllegalArgumentException("请粘贴备份 JSON 内容")
+        val root = runCatching { JSONObject(trimmed) }.getOrNull()
+            ?: throw IllegalArgumentException("备份内容不是有效的 JSON")
+        if (root.optString("schema") != "mediavault-backup-v1" &&
+            !root.has("emby_sources") &&
+            !root.has("alist_sources") &&
+            !root.has("tvbox_config")
+        ) {
+            throw IllegalArgumentException("未识别的备份格式，请粘贴本应用导出的全量备份 JSON")
+        }
+        val counts = store.importBackupObject(root)
+        var tvBoxCount = 0
+        root.optJSONObject("tvbox_config")?.let { tvObj ->
+            runCatching {
+                val cfg = tvBoxRepository.importConfig(tvObj.toString())
+                tvBoxCount = cfg.sites.size
+            }
+        }
+        clearCaches()
+        return "备份恢复成功：Emby ${counts.embyCount}、AList ${counts.alistCount}、TVBox $tvBoxCount、收藏 ${counts.favoritesCount}、历史 ${counts.historyCount}"
+    }
 
     fun clearCaches() {
         aggregatedRecords.clear()

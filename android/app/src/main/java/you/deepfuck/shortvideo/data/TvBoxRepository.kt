@@ -47,7 +47,7 @@ class TvBoxRepository(
         val requestEpoch = requestGeneration.get()
         val payload = if (url != null) download(url.toString(), TvBoxConfigCodec.MAX_CONFIG_CHARS, requestEpoch) else text
         ensureRequestCurrent(requestEpoch)
-        val parsed = TvBoxConfigCodec.decode(payload, url?.toString())
+        val parsed = decodeWithMultiRepoFallback(payload, url?.toString(), requestEpoch, depth = 0)
         ensureRequestCurrent(requestEpoch)
         return store.updateConfig { previous -> TvBoxConfigCodec.merge(previous, parsed) }
     }
@@ -305,7 +305,11 @@ class TvBoxRepository(
             ?: throw TvBoxPlaybackException("所选播放线路不存在")
         val episode = line.episodes.firstOrNull { it.id == episodeId }
             ?: throw TvBoxPlaybackException("线路「${line.name}」中没有所选剧集")
-        val resolved = if (site.type == 3) spiders.player(site, line.name, episode.url) else null
+        val resolved = when (site.type) {
+            3 -> spiders.player(site, line.name, episode.url)
+            4 -> resolveT4Playback(site, line.name, episode.url)
+            else -> null
+        }
         val rawUrl = resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url
         val parse = resolved?.optInt("parse", 0) ?: 0
         if (parse != 0) throw TvBoxPlaybackException("此线路需要网页嗅探，暂无法直接播放，请切换线路")
@@ -646,8 +650,13 @@ class TvBoxRepository(
             }
             throw error
         }
+        val trimmedText = text.trim().removePrefix("\uFEFF").trim()
         val payload = try {
-            JSONObject(text.trim().removePrefix("\uFEFF"))
+            if (site.type == 0 || trimmedText.startsWith("<?xml", ignoreCase = true) || trimmedText.startsWith("<rss", ignoreCase = true)) {
+                parseXmlCmsToJson(trimmedText)
+            } else {
+                JSONObject(TvBoxConfigCodec.stripJsonCommentsAndTrailingCommas(trimmedText))
+            }
         } catch (error: Exception) {
             throw TvBoxProtocolException("Source '${site.name}' returned invalid CMS JSON", error)
         }
@@ -660,6 +669,141 @@ class TvBoxRepository(
         return Payload(payload, false, generation, url, ticket)
     }
 
+    private fun decodeWithMultiRepoFallback(
+        payload: String,
+        origin: String?,
+        requestEpoch: Long,
+        depth: Int,
+    ): TvBoxConfig {
+        val subUrls = if (depth < 2) TvBoxConfigCodec.extractSubRepoUrls(payload, origin) else emptyList()
+        if (subUrls.isNotEmpty()) {
+            var lastErr: Throwable? = null
+            for (subUrl in subUrls.take(5)) {
+                ensureRequestCurrent(requestEpoch)
+                val subResult = runCatching {
+                    val subPayload = download(subUrl, TvBoxConfigCodec.MAX_CONFIG_CHARS, requestEpoch)
+                    decodeWithMultiRepoFallback(subPayload, subUrl, requestEpoch, depth + 1)
+                }
+                if (subResult.isSuccess) return subResult.getOrThrow()
+                lastErr = subResult.exceptionOrNull()
+            }
+            if (lastErr != null) {
+                throw TvBoxConfigException("多仓子线路加载失败：${lastErr.message}", lastErr)
+            }
+        }
+        return TvBoxConfigCodec.decode(payload, origin)
+    }
+
+    private fun resolveT4Playback(site: TvBoxSite, flag: String, rawEpUrl: String): JSONObject? {
+        if (rawEpUrl.toHttpUrlOrNull() != null &&
+            (rawEpUrl.contains(".m3u8", ignoreCase = true) ||
+                rawEpUrl.contains(".mp4", ignoreCase = true) ||
+                rawEpUrl.contains(".mkv", ignoreCase = true))
+        ) {
+            return null
+        }
+        return runCatching {
+            val url = site.api.toHttpUrl().newBuilder()
+                .addQueryParameter("play", rawEpUrl)
+                .addQueryParameter("flag", flag)
+                .apply { if (site.ext.isNotBlank()) addQueryParameter("ext", site.ext) }
+                .build()
+                .toString()
+            val raw = download(url, MAX_RESPONSE_CHARS, requestGeneration.get())
+            JSONObject(TvBoxConfigCodec.stripJsonCommentsAndTrailingCommas(raw))
+        }.getOrNull()
+    }
+
+    private fun parseXmlCmsToJson(xmlText: String): JSONObject {
+        val factory = org.xmlpull.v1.XmlPullParserFactory.newInstance()
+        val parser = factory.newPullParser()
+        parser.setInput(java.io.StringReader(xmlText))
+        val classes = JSONArray()
+        val list = JSONArray()
+        var page = 1
+        var pageCount = 1
+        var total = 0
+        var inVideo = false
+        var currentVideo: JSONObject? = null
+        var playFroms = mutableListOf<String>()
+        var playUrls = mutableListOf<String>()
+        var currentTag = ""
+        var currentAttrId = ""
+        var currentDdFlag = ""
+        var event = parser.eventType
+        while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                org.xmlpull.v1.XmlPullParser.START_TAG -> {
+                    currentTag = parser.name.orEmpty().lowercase()
+                    when (currentTag) {
+                        "list" -> {
+                            page = parser.getAttributeValue(null, "page")?.toIntOrNull() ?: 1
+                            pageCount = parser.getAttributeValue(null, "pagecount")?.toIntOrNull() ?: 1
+                            total = parser.getAttributeValue(null, "recordcount")?.toIntOrNull() ?: 0
+                        }
+                        "ty" -> {
+                            currentAttrId = parser.getAttributeValue(null, "id").orEmpty()
+                        }
+                        "video" -> {
+                            inVideo = true
+                            currentVideo = JSONObject()
+                            playFroms = mutableListOf()
+                            playUrls = mutableListOf()
+                        }
+                        "dd" -> {
+                            currentDdFlag = parser.getAttributeValue(null, "flag").orEmpty().ifBlank { "默认" }
+                        }
+                    }
+                }
+                org.xmlpull.v1.XmlPullParser.TEXT, org.xmlpull.v1.XmlPullParser.CDSECT -> {
+                    val txt = parser.text.orEmpty().trim()
+                    if (txt.isNotEmpty()) {
+                        if (currentTag == "ty" && currentAttrId.isNotBlank()) {
+                            classes.put(JSONObject().put("type_id", currentAttrId).put("type_name", txt))
+                            currentAttrId = ""
+                        } else if (inVideo && currentVideo != null) {
+                            when (currentTag) {
+                                "id" -> currentVideo.put("vod_id", txt)
+                                "name" -> currentVideo.put("vod_name", txt)
+                                "tid" -> currentVideo.put("type_id", txt)
+                                "type" -> currentVideo.put("type_name", txt)
+                                "pic" -> currentVideo.put("vod_pic", txt)
+                                "note" -> currentVideo.put("vod_remarks", txt)
+                                "last" -> currentVideo.put("vod_time", txt)
+                                "year" -> currentVideo.put("vod_year", txt)
+                                "area" -> currentVideo.put("vod_area", txt)
+                                "des" -> currentVideo.put("vod_content", txt)
+                                "dd" -> {
+                                    playFroms += currentDdFlag
+                                    playUrls += txt
+                                }
+                            }
+                        }
+                    }
+                }
+                org.xmlpull.v1.XmlPullParser.END_TAG -> {
+                    if (parser.name.equals("video", ignoreCase = true) && currentVideo != null) {
+                        if (playFroms.isNotEmpty()) {
+                            currentVideo.put("vod_play_from", playFroms.joinToString("$$$"))
+                            currentVideo.put("vod_play_url", playUrls.joinToString("$$$"))
+                        }
+                        list.put(currentVideo)
+                        currentVideo = null
+                        inVideo = false
+                    }
+                    currentTag = ""
+                }
+            }
+            event = parser.next()
+        }
+        return JSONObject()
+            .put("page", page)
+            .put("pagecount", pageCount)
+            .put("total", total)
+            .put("class", classes)
+            .put("list", list)
+    }
+
     private fun bundledText(): String? = try {
         appContext.assets.open("tvbox.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
     } catch (_: FileNotFoundException) {
@@ -669,7 +813,7 @@ class TvBoxRepository(
     private fun download(url: String, maxChars: Int, requestEpoch: Long = requestGeneration.get()): String {
         val call = client.newCall(
             Request.Builder().url(url).header("Accept", "application/json,text/plain,*/*")
-                .header("User-Agent", "ShortVideo-CMS/1.0").build(),
+                .header("User-Agent", "okhttp/3.12.11").build(),
         )
         pendingCalls += call
         try {

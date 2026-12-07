@@ -634,8 +634,21 @@ class DualTrackViewModel internal constructor(
     private suspend fun performSearch(query: String, filter: V1SourceFilter) {
         mutableState.update { it.copy(searchLoading = true, searchError = null) }
         try {
-            val res = withContext(Dispatchers.IO) { engine.search(query, filter) }
             val recent = preferences.rememberDualTrackSearch(query)
+            val res = withContext(Dispatchers.IO) {
+                engine.searchStreaming(query, filter) { partial ->
+                    mutableState.update { state ->
+                        if (state.searchQuery.trim() != query.trim()) state
+                        else state.copy(
+                            searchResults = partial.items,
+                            recentSearches = recent,
+                            searchLoading = partial.sourcesCompleted + partial.sourcesFailed < partial.sourcesQueried,
+                            searchError = null,
+                            searchFailedSources = partial.sourcesFailed,
+                        )
+                    }
+                }
+            }
             mutableState.update {
                 it.copy(
                     searchResults = res.items,
@@ -1620,6 +1633,24 @@ class DualTrackViewModel internal constructor(
         409 -> "更新版本已变化，请重新检查"
         422 -> "安装包完整性校验失败，请重新下载"
         else -> (error as? IOException)?.message ?: error.message ?: "无法检查或下载应用更新"
+    }
+
+    fun exportFullBackupJson(): String = engine.exportFullBackup()
+
+    fun importFullBackupJson(rawJson: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) { engine.importFullBackup(rawJson) }
+                refreshSources()
+                refreshFavorites()
+                refreshHistory()
+                loadExplore()
+                showToast(summary)
+                onDone()
+            } catch (error: Throwable) {
+                showToast(error.message ?: "导入备份失败")
+            }
+        }
     }
 
     fun readRuntimeLogs(): String = logs.readText()

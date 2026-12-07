@@ -33,6 +33,7 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -321,6 +322,8 @@ internal class StreamRedirectResolver(
         val costMs: Long,
     )
 
+    private val inFlightRedirects = ConcurrentHashMap<String, CompletableFuture<String>>()
+
     private val noRedirectClient: OkHttpClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -349,14 +352,37 @@ internal class StreamRedirectResolver(
         if (originUrl.scheme !in setOf("http", "https")) {
             return ResolveResult(originalUrl, cached = true, costMs = 0L)
         }
-        if (forceRefresh) cache.invalidate(originalUrl)
-        var fetchedFromNetwork = false
-        val resolvedUrl = runCatching {
-            cache.resolve(originalUrl) {
-                fetchedFromNetwork = true
-                followRedirectsOnce(originUrl, requestHeaders)
+        if (forceRefresh) {
+            cache.invalidate(originalUrl)
+        } else {
+            cache.peek(originalUrl)?.let { hit ->
+                return ResolveResult(url = hit, cached = true, costMs = 0L)
             }
-        }.getOrDefault(originalUrl)
+        }
+
+        // Single-Flight: coalesce concurrent 302 resolves (e.g. detail prewarm + Play click)
+        val created = CompletableFuture<String>()
+        val existing = inFlightRedirects.putIfAbsent(originalUrl, created)
+        if (existing != null) {
+            val joined = runCatching { existing.get(15, TimeUnit.SECONDS) }.getOrDefault(originalUrl)
+            val costMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            return ResolveResult(url = joined, cached = true, costMs = costMs)
+        }
+
+        var fetchedFromNetwork = false
+        val resolvedUrl = try {
+            runCatching {
+                cache.resolve(originalUrl) {
+                    fetchedFromNetwork = true
+                    followRedirectsOnce(originUrl, requestHeaders)
+                }
+            }.getOrDefault(originalUrl).also { created.complete(it) }
+        } catch (err: Throwable) {
+            created.complete(originalUrl)
+            originalUrl
+        } finally {
+            inFlightRedirects.remove(originalUrl, created)
+        }
         val costMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
         return ResolveResult(url = resolvedUrl, cached = !fetchedFromNetwork, costMs = costMs)
     }

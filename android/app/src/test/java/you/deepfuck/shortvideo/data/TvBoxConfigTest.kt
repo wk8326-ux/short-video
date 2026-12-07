@@ -39,17 +39,15 @@ class TvBoxConfigTest {
 
     @Test
     fun unsupportedOnlyConfigurationHasAnExplicitError() {
-        listOf(0, 2, 4).forEach { type ->
-            val error = expectConfigError { TvBoxConfigCodec.decode(raw.replace("\"type\":1", "\"type\":$type")) }
-            assertTrue(error.message.orEmpty().contains("Example"))
-            assertTrue(error.message.orEmpty().contains("$type"))
-            assertTrue(error.message.orEmpty().contains("CMS type 1"))
-        }
+        val error = expectConfigError { TvBoxConfigCodec.decode(raw.replace("\"type\":1", "\"type\":2")) }
+        assertTrue(error.message.orEmpty().contains("Example"))
+        assertTrue(error.message.orEmpty().contains("2"))
+        assertTrue(error.message.orEmpty().contains("CMS type 1"))
         expectConfigError { TvBoxConfigCodec.decode(raw.replace("https://example.com/api.php/provide/vod/", "csp_Test")) }
-        val mixed = raw.replace("]}", ",{\"key\":\"spider\",\"name\":\"Unsupported spider\",\"type\":4,\"api\":\"csp_Test\"}]}")
+        val mixed = raw.replace("]}", ",{\"key\":\"spider\",\"name\":\"Unsupported spider\",\"type\":2,\"api\":\"csp_Test\"}]}")
         val decoded = TvBoxConfigCodec.decode(mixed)
         assertEquals(listOf("cms"), decoded.sites.map { it.key })
-        assertEquals(listOf("Unsupported spider（type 4）"), decoded.unsupportedSites)
+        assertEquals(listOf("Unsupported spider（type 2）"), decoded.unsupportedSites)
         assertEquals(decoded, TvBoxConfigCodec.decode(TvBoxConfigCodec.encode(decoded).toString()))
     }
 

@@ -254,7 +254,7 @@ class TvBoxRepositoryTest {
     @Test
     fun invalidConfigOrFailedSubscriptionNeverReplacesStoredConfig() {
         val previous = repository.config()
-        expectFailure<TvBoxConfigException> { repository.importConfig(configuration().replace("\"type\":1", "\"type\":4")) }
+        expectFailure<TvBoxConfigException> { repository.importConfig(configuration().replace("\"type\":1", "\"type\":2")) }
         assertEquals(previous, repository.config())
         enqueue(JSONObject().put("sites", JSONArray()))
         expectFailure<TvBoxConfigException> { repository.importConfig(server.url("/bad-config").toString()) }

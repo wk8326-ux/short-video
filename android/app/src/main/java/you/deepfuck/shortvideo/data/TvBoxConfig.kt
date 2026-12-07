@@ -3,6 +3,9 @@ package you.deepfuck.shortvideo.data
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import java.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
@@ -14,7 +17,8 @@ object TvBoxConfigCodec {
         if (input.length > MAX_CONFIG_CHARS) throw TvBoxConfigException("TVBox 配置不能超过 4 MB")
         var text = input.trim().removePrefix("\uFEFF").trim()
         repeat(4) {
-            if (text.startsWith("{")) return parse(text, origin)
+            val cleaned = stripJsonCommentsAndTrailingCommas(text)
+            if (cleaned.startsWith("{")) return parse(cleaned, origin)
             text = decodeEnvelope(text)
         }
         throw TvBoxConfigException("请输入 JSON、Base64 或十六进制 TVBox 配置")
@@ -37,13 +41,17 @@ object TvBoxConfigCodec {
             val key = site.optString("key").trim()
             val name = site.optString("name").trim().ifEmpty { key }
             val type = site.optInt("type", -1)
-            if (type !in setOf(1, 3)) {
+            if (type !in setOf(0, 1, 3, 4)) {
                 unsupported += "${name.ifBlank { "第 ${index + 1} 个站点" }}（type ${site.opt("type") ?: "未填写"}）"
                 return@mapNotNull null
             }
             if (key.isBlank()) throw TvBoxConfigException("第 ${index + 1} 个站点缺少 key")
             val siteOrigin = if (site.has("siteOrigin")) site.optString("siteOrigin").takeUnless { it.isBlank() || it == "null" } else origin
             val rawApi = site.optString("api").trim()
+            if (type == 3 && rawApi.substringBefore('?').substringBefore('#').endsWith(".py", ignoreCase = true)) {
+                unsupported += "$name（Python 爬虫 .py 端侧暂不支持）"
+                return@mapNotNull null
+            }
             val canonicalApi = if (type == 3 && rawApi.startsWith("csp_")) rawApi
                 else resolveHttp(rawApi, siteOrigin, "站点「$name」的 API")
             val rawSpider = site.optString("jar").ifBlank { site.optString("spider") }
@@ -60,8 +68,12 @@ object TvBoxConfigCodec {
             val rawExt = site.opt("ext")?.takeUnless { it == JSONObject.NULL }?.toString().orEmpty()
             val ext = if (type == 3 && (rawExt.startsWith("./") || rawExt.startsWith("../")))
                 resolveHttp(rawExt, siteOrigin, "站点「$name」的规则") else rawExt
-            val id = if (type == 1) "tvbox:${tvBoxDigest("cms1\n$key\n$canonicalApi")}" else
-                "tvbox:${tvBoxDigest("spider3\n$key\n$canonicalApi\n${spider?.substringBefore(";md5;")}\n${canonicalJson(ext)}") }"
+            val id = when (type) {
+                1 -> "tvbox:${tvBoxDigest("cms1\n$key\n$canonicalApi")}"
+                0 -> "tvbox:${tvBoxDigest("cms0\n$key\n$canonicalApi")}"
+                4 -> "tvbox:${tvBoxDigest("t4\n$key\n$canonicalApi\n${canonicalJson(ext)}")}"
+                else -> "tvbox:${tvBoxDigest("spider3\n$key\n$canonicalApi\n${spider?.substringBefore(";md5;")}\n${canonicalJson(ext)}")}"
+            }
             if (!seenIds.add(id)) return@mapNotNull null
             TvBoxSite(
                 id = id,
@@ -95,10 +107,120 @@ object TvBoxConfigCodec {
         }.distinct()
     }
 
+    /** Extract sub-repository URLs if a subscription is a multi-route (urls) or multi-repo (storeHouse) index. */
+    fun extractSubRepoUrls(input: String, origin: String? = null): List<String> {
+        var text = input.trim().removePrefix("\uFEFF").trim()
+        repeat(4) {
+            val cleaned = stripJsonCommentsAndTrailingCommas(text)
+            if (cleaned.startsWith("{")) {
+                val root = runCatching { JSONObject(cleaned) }.getOrNull() ?: return emptyList()
+                if (root.optJSONArray("sites")?.length()?.let { it > 0 } == true) return emptyList()
+                val out = mutableListOf<String>()
+                fun collectFrom(arrayName: String, urlKey: String) {
+                    val arr = root.optJSONArray(arrayName) ?: return
+                    for (i in 0 until arr.length()) {
+                        val rawUrl = arr.optJSONObject(i)?.optString(urlKey)?.trim().orEmpty()
+                        if (rawUrl.isBlank()) continue
+                        val resolved = rawUrl.toHttpUrlOrNull()?.toString()
+                            ?: origin?.toHttpUrlOrNull()?.resolve(rawUrl)?.toString()
+                        if (!resolved.isNullOrBlank()) out += resolved
+                    }
+                }
+                collectFrom("urls", "url")
+                collectFrom("storeHouse", "sourceUrl")
+                return out.distinct()
+            }
+            text = runCatching { decodeEnvelope(text) }.getOrElse { return emptyList() }
+        }
+        return emptyList()
+    }
+
+    internal fun stripJsonCommentsAndTrailingCommas(raw: String): String {
+        val text = raw.trim().removePrefix("\uFEFF").trim()
+        if (!text.startsWith("{") && !text.startsWith("/") && !text.startsWith("[")) return text
+        val sb = StringBuilder(text.length)
+        var i = 0
+        var inString = false
+        var escaped = false
+        while (i < text.length) {
+            val c = text[i]
+            if (inString) {
+                sb.append(c)
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                sb.append(c)
+                i++
+                continue
+            }
+            if (c == '/' && i + 1 < text.length && text[i + 1] == '/') {
+                i += 2
+                while (i < text.length && text[i] != '\n') i++
+                continue
+            }
+            if (c == '/' && i + 1 < text.length && text[i + 1] == '*') {
+                i += 2
+                while (i + 1 < text.length && !(text[i] == '*' && text[i + 1] == '/')) i++
+                i = (i + 2).coerceAtMost(text.length)
+                continue
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString().replace(Regex(",\\s*([}\\]])"), "$1").trim()
+    }
+
+    internal fun decryptTvBox2423IfMatched(compactHex: String): String? {
+        val lower = compactHex.lowercase()
+        val keyStart = lower.indexOf("2423")
+        if (keyStart < 0) return null
+        val keyEnd = lower.indexOf("2324", keyStart + 4)
+        if (keyEnd <= keyStart + 4 || lower.length < keyEnd + 4 + 26) return null
+        val cipherHex = lower.substring(keyEnd + 4, lower.length - 26)
+        if (cipherHex.isEmpty() || cipherHex.length % 2 != 0) return null
+        if (!lower.all { it in '0'..'9' || it in 'a'..'f' }) return null
+        return runCatching {
+            fun hexToBytes(h: String): ByteArray =
+                ByteArray(h.length / 2) { idx -> h.substring(idx * 2, idx * 2 + 2).toInt(16).toByte() }
+            val keyRaw = String(hexToBytes(lower.substring(keyStart + 4, keyEnd)), Charsets.UTF_8)
+            val ivRaw = String(hexToBytes(lower.substring(lower.length - 26)), Charsets.UTF_8)
+            val keyBytes = keyRaw.padEnd(16, '0').substring(0, 16).toByteArray(Charsets.UTF_8)
+            val ivBytes = ivRaw.padEnd(16, '0').substring(0, 16).toByteArray(Charsets.UTF_8)
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(ivBytes))
+            val plain = cipher.doFinal(hexToBytes(cipherHex))
+            String(plain, Charsets.UTF_8).trim().removePrefix("\uFEFF").trim()
+        }.getOrNull()
+    }
+
     private fun decodeEnvelope(input: String): String {
-        val text = input.removePrefix("base64://").removePrefix("b64://")
+        val trimmed = input.trim()
+        // Double-star (**) steganography used by mainstream TVBox configs (e.g. FTY/Moyu)
+        val starIdx = trimmed.indexOf("**")
+        if (starIdx >= 0 && starIdx + 2 < trimmed.length) {
+            val candidate = trimmed.substring(starIdx + 2).replace(Regex("\\s"), "")
+            val decodedStar = runCatching {
+                val bytes = runCatching { Base64.getDecoder().decode(candidate) }
+                    .getOrElse { Base64.getUrlDecoder().decode(candidate) }
+                String(bytes, Charsets.UTF_8).trim().removePrefix("\uFEFF").trim()
+            }.getOrNull()
+            if (!decodedStar.isNullOrBlank() && stripJsonCommentsAndTrailingCommas(decodedStar).startsWith("{")) {
+                return decodedStar
+            }
+        }
+        val text = trimmed.removePrefix("base64://").removePrefix("b64://")
             .removePrefix("data:application/json;base64,").trim()
         val hex = text.removePrefix("hex://").removePrefix("0x").replace(Regex("\\s"), "")
+        decryptTvBox2423IfMatched(hex)?.let { return it }
         val bytes = try {
             if (hex.isNotEmpty() && hex.length % 2 == 0 && hex.all { it.digitToIntOrNull(16) != null }) {
                 ByteArray(hex.length / 2) { index -> hex.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
@@ -155,8 +277,12 @@ object TvBoxConfigCodec {
             if (restoreRemoved) previous.removedSites - incoming.sites.map(::fingerprint).toSet() else previous.removedSites)
     }
 
-    internal fun fingerprint(site: TvBoxSite): String =
-        if (site.type == 1) "1\n${site.api}" else "3\n${site.api}\n${site.spider?.substringBefore(";md5;")}\n${canonicalJson(site.ext)}"
+    internal fun fingerprint(site: TvBoxSite): String = when (site.type) {
+        1 -> "1\n${site.api}"
+        0 -> "0\n${site.api}"
+        4 -> "4\n${site.api}\n${canonicalJson(site.ext)}"
+        else -> "3\n${site.api}\n${site.spider?.substringBefore(";md5;")}\n${canonicalJson(site.ext)}"
+    }
 
     private fun canonicalJson(text: String): String = runCatching {
         fun canonical(value: Any?): String = when (value) {
