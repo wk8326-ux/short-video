@@ -439,8 +439,6 @@ internal fun DualTrackPlayerScreen(
                         .align(Alignment.Center)
                         .size(52.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.50f))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.28f), CircleShape)
                         .clickable {
                             onTogglePlayback()
                             bumpOsd()
@@ -451,7 +449,7 @@ internal fun DualTrackPlayerScreen(
                         imageVector = if (snapshot.playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                         contentDescription = if (snapshot.playWhenReady) "暂停" else "播放",
                         tint = Color.White,
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(42.dp),
                     )
                 }
             }

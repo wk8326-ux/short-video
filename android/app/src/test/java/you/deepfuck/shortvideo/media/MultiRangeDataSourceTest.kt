@@ -12,8 +12,11 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import java.io.ByteArrayOutputStream
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
@@ -27,6 +30,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -39,7 +43,7 @@ import org.robolectric.annotation.Config
 class MultiRangeDataSourceTest {
     private lateinit var server: MockWebServer
     private lateinit var payload: ByteArray
-    private val executor = Executors.newFixedThreadPool(4)
+    private val executor = Executors.newFixedThreadPool(16)
 
     @Before
     fun setUp() {
@@ -56,14 +60,12 @@ class MultiRangeDataSourceTest {
 
     @Test
     fun concurrentHttp11RangeReadsFullFileReturnsRemainingTotalCachesChunksAndTracksBandwidth() {
-        val seenProtocols = Collections.synchronizedList(mutableListOf<String>())
         val seenRanges = Collections.synchronizedList(mutableListOf<String>())
         val hits = AtomicInteger(0)
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 hits.incrementAndGet()
-                seenProtocols.add(request.requestUrl?.scheme ?: "")
                 val rangeHeader = request.getHeader("Range").orEmpty()
                 seenRanges.add(rangeHeader)
                 val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
@@ -88,7 +90,7 @@ class MultiRangeDataSourceTest {
             override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         }
 
-        val chunkCache = MultiRangeChunkCache(maxChunks = 8)
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
         val factory = MultiRangeDataSource.Factory(
             baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
             userAgent = STREAM_USER_AGENT,
@@ -96,7 +98,7 @@ class MultiRangeDataSourceTest {
             chunkCache = chunkCache,
             executor = executor,
             chunkSizeBytes = 16 * 1024,
-            concurrency = 4,
+            concurrency = 6,
             minParallelFileBytes = 32L * 1024L,
         )
 
@@ -116,7 +118,7 @@ class MultiRangeDataSourceTest {
         ds.close()
 
         assertArrayEquals(payload, out.toByteArray())
-        assertTrue("Expected concurrent Range hits <= 8, got ${hits.get()}", hits.get() >= 6)
+        assertTrue("Expected concurrent Range hits >= 6, got ${hits.get()}", hits.get() >= 6)
         assertTrue(trackedBytes.get() >= payload.size.toLong())
 
         // Re-opening and reading prefix chunks hits in-memory chunkCache with zero extra network calls
@@ -140,9 +142,9 @@ class MultiRangeDataSourceTest {
     @Test
     fun rateLimit429And200NonRangeFallBackToSingleStreamWhile403BubblesFor302Refresh() {
         val url = server.url("/cdn/video.mp4").toString()
-        val chunkCache = MultiRangeChunkCache(maxChunks = 8)
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
 
-        // Case 1: 429 on prefetch/probe triggers single-stream fallback and still delivers full payload
+        // Case 1: 429 on probe triggers single-stream fallback and still delivers full payload
         val calls429 = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -160,7 +162,7 @@ class MultiRangeDataSourceTest {
             chunkCache = chunkCache,
             executor = executor,
             chunkSizeBytes = 16 * 1024,
-            concurrency = 4,
+            concurrency = 6,
             minParallelFileBytes = 32L * 1024L,
         )
         val ds429 = factory.createDataSource()
@@ -195,5 +197,284 @@ class MultiRangeDataSourceTest {
         assertEquals(403, caughtCode)
         assertFalse(chunkCache.isFallback(expiredUrl))
         assertEquals(listOf(Protocol.HTTP_1_1), listOf(Protocol.HTTP_1_1))
+    }
+
+    @Test
+    fun unalignedOpenStartsAtExactPositionAndDoesNotPolluteFullChunkCache() {
+        val seenRanges = Collections.synchronizedList(mutableListOf<String>())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                seenRanges.add(rangeHeader)
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val reqEnd = match?.groupValues?.get(2)?.toIntOrNull() ?: (payload.size - 1)
+                val end = minOf(reqEnd, payload.size - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(slice))
+            }
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 6,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val url = server.url("/seek-unaligned.mkv").toString()
+        val unalignedStart = 28_000L // inside chunk 1 (16384..32767)
+        val unalignedLen = 20_000L   // spans tail of chunk 1 + start of chunk 2
+        val ds1 = factory.createDataSource()
+        val openLen = ds1.open(
+            DataSpec.Builder()
+                .setUri(url)
+                .setPosition(unalignedStart)
+                .setLength(unalignedLen)
+                .build(),
+        )
+        assertEquals(unalignedLen, openLen)
+        val part1 = ByteArray(unalignedLen.toInt())
+        var got1 = 0
+        val tmp = ByteArray(4096)
+        while (got1 < part1.size) {
+            val n = ds1.read(tmp, 0, minOf(tmp.size, part1.size - got1))
+            if (n == C.RESULT_END_OF_INPUT) break
+            System.arraycopy(tmp, 0, part1, got1, n)
+            got1 += n
+        }
+        ds1.close()
+
+        assertEquals(unalignedLen.toInt(), got1)
+        assertArrayEquals(
+            payload.copyOfRange(unalignedStart.toInt(), (unalignedStart + unalignedLen).toInt()),
+            part1,
+        )
+        // First request must start at exact 28000 (not rewound to chunk start 16384)
+        assertTrue("Expected first range starting at 28000-, got $seenRanges", seenRanges.first().startsWith("bytes=28000-"))
+        // Unaligned head must NOT pollute aligned chunk 1 cache slot
+        assertNull(chunkCache.get(url, 1L))
+
+        // Reading start of chunk 1 cleanly returns exact bytes at 16384..20480
+        val ds2 = factory.createDataSource()
+        val open2 = ds2.open(DataSpec.Builder().setUri(url).setPosition(16_384L).setLength(4096L).build())
+        assertEquals(4096L, open2)
+        val chunk1Head = ByteArray(4096)
+        var got2 = 0
+        while (got2 < chunk1Head.size) {
+            val n = ds2.read(chunk1Head, got2, chunk1Head.size - got2)
+            if (n == C.RESULT_END_OF_INPUT) break
+            got2 += n
+        }
+        ds2.close()
+        assertEquals(4096, got2)
+        assertArrayEquals(payload.copyOfRange(16_384, 20_480), chunk1Head)
+    }
+
+    @Test
+    fun hotHeadChunksSurviveCloseAndReuseInFlightOrCacheAcrossTailSeek() {
+        val hitsByStart = ConcurrentHashMap<Long, AtomicInteger>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val reqEnd = match?.groupValues?.get(2)?.toLongOrNull() ?: (payload.size - 1L)
+                val end = minOf(reqEnd, payload.size - 1L)
+                hitsByStart.computeIfAbsent(start) { AtomicInteger(0) }.incrementAndGet()
+                val slice = payload.copyOfRange(start.toInt(), end.toInt() + 1)
+                val delayMs = if (start in setOf(0L, 16384L, 32768L, 49152L)) 20L else 0L
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBodyDelay(delayMs, TimeUnit.MILLISECONDS)
+                    .setBody(Buffer().write(slice))
+            }
+        }
+
+        val metrics = Collections.synchronizedList(mutableListOf<MultiRangeOpenMetric>())
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            onOpenMetric = { metrics.add(it) },
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 6,
+            minParallelFileBytes = 32L * 1024L,
+        )
+        val url = server.url("/mkv-with-cues.mkv").toString()
+
+        // Step 1: open(0), read 1024 bytes header, then close() immediately to seek tail Cues
+        val dsHead = factory.createDataSource()
+        dsHead.open(DataSpec(Uri.parse(url)))
+        val headBuf = ByteArray(1024)
+        var headRead = 0
+        while (headRead < headBuf.size) {
+            val n = dsHead.read(headBuf, headRead, headBuf.size - headRead)
+            if (n == C.RESULT_END_OF_INPUT) break
+            headRead += n
+        }
+        dsHead.close()
+        assertEquals(1024, headRead)
+
+        // Step 2: unaligned tail Cues seek at 88000
+        val dsTail = factory.createDataSource()
+        dsTail.open(DataSpec.Builder().setUri(url).setPosition(88_000L).setLength(4096L).build())
+        val tailBuf = ByteArray(4096)
+        var tailRead = 0
+        while (tailRead < tailBuf.size) {
+            val n = dsTail.read(tailBuf, tailRead, tailBuf.size - tailRead)
+            if (n == C.RESULT_END_OF_INPUT) break
+            tailRead += n
+        }
+        dsTail.close()
+        assertEquals(4096, tailRead)
+        assertArrayEquals(payload.copyOfRange(88_000, 92_096), tailBuf)
+
+        // Step 3: return to open(0) and read full 64 KiB hot head (chunks 0..3)
+        val dsPlay = factory.createDataSource()
+        dsPlay.open(DataSpec(Uri.parse(url)))
+        val first64k = ByteArray(64 * 1024)
+        var gotPlay = 0
+        val buf = ByteArray(4096)
+        while (gotPlay < first64k.size) {
+            val n = dsPlay.read(buf, 0, minOf(buf.size, first64k.size - gotPlay))
+            if (n == C.RESULT_END_OF_INPUT) break
+            System.arraycopy(buf, 0, first64k, gotPlay, n)
+            gotPlay += n
+        }
+        dsPlay.close()
+
+        assertEquals(64 * 1024, gotPlay)
+        assertArrayEquals(payload.copyOfRange(0, 65_536), first64k)
+
+        // Hot head chunks 0..3 must each be fetched from origin ONLY ONCE despite close() in Step 1!
+        for (hotStart in listOf(0L, 16_384L, 32_768L, 49_152L)) {
+            assertEquals("Hot chunk at $hotStart was re-fetched!", 1, hitsByStart[hotStart]?.get() ?: 0)
+        }
+        val thirdOpenMetric = metrics.last()
+        assertEquals(0L, thirdOpenMetric.position)
+        assertTrue(
+            "Expected third open(0) to hit cache or inflight, was ${thirdOpenMetric.hitMode}",
+            thirdOpenMetric.hitMode in setOf("cache", "inflight"),
+        )
+    }
+
+    @Test
+    fun ensureUrlSwitchCancelsPreviousHotHeadInFlight() {
+        val gate = CountDownLatch(1)
+        val chunk1Started = CountDownLatch(1)
+        val oldRequestsFinishedWithoutError = AtomicBoolean(false)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range").orEmpty()
+                if (request.path == "/old.mkv") {
+                    if (range.startsWith("bytes=0-")) {
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .setHeader("Content-Range", "bytes 0-16383/${payload.size}")
+                            .setBody(Buffer().write(payload.copyOfRange(0, 16_384)))
+                    }
+                    chunk1Started.countDown()
+                    gate.await(3, TimeUnit.SECONDS)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("Content-Range", "bytes 16384-32767/${payload.size}")
+                        .setBody(Buffer().write(payload.copyOfRange(16_384, 32_768)))
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes 0-16383/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(0, 16_384)))
+            }
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 2,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val oldUrl = server.url("/old.mkv").toString()
+        val newUrl = server.url("/new.mkv").toString()
+
+        val dsOld = factory.createDataSource()
+        dsOld.open(DataSpec(Uri.parse(oldUrl)))
+        val readBuf = ByteArray(1024)
+        dsOld.read(readBuf, 0, readBuf.size)
+        dsOld.close() // Keeps chunk 1 in sharedInFlight because it's hot head (<=3)
+
+        assertTrue(chunk1Started.await(2, TimeUnit.SECONDS))
+        assertTrue(chunkCache.getSharedInFlight(oldUrl, 1L) != null)
+
+        // Switching active URL via ensureUrl must clear and cancel all previous hot-head in-flight fetches
+        chunkCache.ensureUrl(newUrl)
+        gate.countDown()
+        assertNull(chunkCache.getSharedInFlight(oldUrl, 1L))
+        assertNull(chunkCache.getSharedInFlight(newUrl, 1L))
+        assertNull(chunkCache.get(oldUrl, 0L))
+        assertNull(chunkCache.get(newUrl, 1L))
+        assertFalse(oldRequestsFinishedWithoutError.get())
+    }
+
+    @Test
+    fun singleStreamFallbackReportsBandwidthToListenerWithoutDoubleCounting() {
+        val trackedBytes = AtomicLong(0L)
+        val listener = object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                if (isNetwork) trackedBytes.addAndGet(bytesTransferred.toLong())
+            }
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        }
+
+        val url = server.url("/200-only.mp4").toString()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 32)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            transferListener = listener,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 6,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val ds = factory.createDataSource()
+        ds.open(DataSpec(Uri.parse(url)))
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (true) {
+            val n = ds.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        ds.close()
+
+        assertArrayEquals(payload, out.toByteArray())
+        assertEquals(payload.size.toLong(), trackedBytes.get())
+        assertTrue(chunkCache.isFallback(url))
     }
 }

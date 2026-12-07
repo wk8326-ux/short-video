@@ -818,8 +818,16 @@ class DualTrackViewModel internal constructor(
                     ?: withContext(Dispatchers.IO) {
                         engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
                     }
+                val resolvedRouteId = info.routeId.ifBlank { routeId }
+                val selectedRoute = detail.routes.firstOrNull { it.routeId == resolvedRouteId }
+                val isCloudTrack = selectedRoute?.let { it.isEmbyTrack || it.isAlistTrack }
+                    ?: (resolvedRouteId.startsWith("emby:") || resolvedRouteId.startsWith("alist:"))
+                val useCloudAcceleration = isCloudTrack && !info.isHls
                 val resolveCostMs = android.os.SystemClock.elapsedRealtime() - startedMs
-                logs.info("play_info_resolved", "item=${detail.item.id} route=$routeId costMs=$resolveCostMs prewarmed=${prewarmed != null}")
+                logs.info(
+                    "play_info_resolved",
+                    "item=${detail.item.id} route=$resolvedRouteId costMs=$resolveCostMs prewarmed=${prewarmed != null} cloudAccel=$useCloudAcceleration hls=${info.isHls}",
+                )
                 if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
 
                 val mediaKey = "${detail.item.id}:$routeId:$episode".hashCode().toLong()
@@ -835,6 +843,7 @@ class DualTrackViewModel internal constructor(
                     autoPlay = true,
                     format = info.format,
                     bypassDiskCache = true,
+                    enableCloudAcceleration = useCloudAcceleration,
                 )
                 if (!started) {
                     throw IllegalStateException("Media3 初始化播放失败")

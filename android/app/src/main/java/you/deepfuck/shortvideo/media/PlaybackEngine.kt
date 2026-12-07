@@ -193,6 +193,29 @@ internal fun playbackHttpClient(
 internal const val STREAM_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 MediaVault/2.2"
 
+internal fun shouldUseCloudAcceleration(
+    enableCloudAcceleration: Boolean,
+    isHlsStream: Boolean,
+): Boolean = enableCloudAcceleration && !isHlsStream
+
+internal fun buildNativeDirectDataSourceFactory(
+    httpClient: OkHttpClient,
+    requestHeaders: Map<String, String>,
+    transferListener: TransferListener,
+): DataSource.Factory {
+    val customUserAgent = requestHeaders.entries
+        .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) && it.value.isNotBlank() }
+        ?.value
+    return OkHttpDataSource.Factory(httpClient)
+        .setTransferListener(transferListener)
+        .apply {
+            setUserAgent(customUserAgent ?: STREAM_USER_AGENT)
+            if (requestHeaders.isNotEmpty()) {
+                setDefaultRequestProperties(requestHeaders)
+            }
+        }
+}
+
 internal class RealtimeBandwidthTracker(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val windowMs: Long = 1500L,
@@ -262,6 +285,12 @@ internal class StreamRedirectResolver(
     private val cache: ResolvedPlayUrlCache,
     private val maxRedirects: Int = 5,
 ) {
+    data class ResolveResult(
+        val url: String,
+        val cached: Boolean,
+        val costMs: Long,
+    )
+
     private val noRedirectClient: OkHttpClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -274,16 +303,32 @@ internal class StreamRedirectResolver(
         originalUrl: String,
         requestHeaders: Map<String, String> = emptyMap(),
         forceRefresh: Boolean = false,
-    ): String {
-        if (isHlsUrl(originalUrl)) return originalUrl
-        val originUrl = originalUrl.toHttpUrlOrNull() ?: return originalUrl
-        if (originUrl.scheme !in setOf("http", "https")) return originalUrl
+    ): String = resolveWithMeta(originalUrl, requestHeaders, forceRefresh).url
+
+    fun resolveWithMeta(
+        originalUrl: String,
+        requestHeaders: Map<String, String> = emptyMap(),
+        forceRefresh: Boolean = false,
+    ): ResolveResult {
+        val startNs = System.nanoTime()
+        if (isHlsUrl(originalUrl)) {
+            return ResolveResult(originalUrl, cached = true, costMs = 0L)
+        }
+        val originUrl = originalUrl.toHttpUrlOrNull()
+            ?: return ResolveResult(originalUrl, cached = true, costMs = 0L)
+        if (originUrl.scheme !in setOf("http", "https")) {
+            return ResolveResult(originalUrl, cached = true, costMs = 0L)
+        }
         if (forceRefresh) cache.invalidate(originalUrl)
-        return runCatching {
+        var fetchedFromNetwork = false
+        val resolvedUrl = runCatching {
             cache.resolve(originalUrl) {
+                fetchedFromNetwork = true
                 followRedirectsOnce(originUrl, requestHeaders)
             }
         }.getOrDefault(originalUrl)
+        val costMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        return ResolveResult(url = resolvedUrl, cached = !fetchedFromNetwork, costMs = costMs)
     }
 
     fun invalidate(originalUrl: String) {
@@ -370,8 +415,19 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val forceRefreshStreamUrls = ConcurrentHashMap.newKeySet<String>()
     private var currentEntry: MediaEntry? = null
     private var currentUseDiskCache: Boolean = true
+    private var currentCloudAcceleration: Boolean = false
     private var hasRenderedFirstReady: Boolean = false
     private var prepareStartedAtMs: Long = 0L
+    private val startupMetricLock = Any()
+    private var startup302Logged: Boolean = false
+    private var startup302Ms: Long = -1L
+    private var startup302Cached: Boolean = false
+    private var startupHeadOpenLogged: Boolean = false
+    private var startupHeadOpenMs: Long = -1L
+    private var startupHeadHitMode: String = ""
+    private var startupTailSeekLogged: Boolean = false
+    private var startupTailSeekMs: Long = -1L
+    private var startupTailSeekPos: Long = -1L
     private val queueEntries = linkedMapOf<Long, MediaEntry>()
     private var prefetchJob: Job? = null
     private val prefetchLock = Any()
@@ -386,10 +442,10 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val playbackPreferences = PlaybackPreferences(context.applicationContext)
     private val httpClient = playbackHttpClient({ playbackPreferences.sessionCookie })
     private val bandwidthTracker = RealtimeBandwidthTracker()
-    private val multiRangeChunkCache = MultiRangeChunkCache(maxChunks = 8)
+    private val multiRangeChunkCache = MultiRangeChunkCache(maxChunks = 32)
     private val multiRangeThreadId = AtomicInteger(1)
     private val multiRangeExecutor: ExecutorService = Executors.newFixedThreadPool(
-        MultiRangeDataSource.DEFAULT_CONCURRENCY,
+        MULTI_RANGE_POOL_THREADS,
         ThreadFactory { runnable ->
             Thread(runnable, "multi-range-${multiRangeThreadId.getAndIncrement()}").apply {
                 isDaemon = true
@@ -402,6 +458,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         transferListener = bandwidthTracker,
         chunkCache = multiRangeChunkCache,
         executor = multiRangeExecutor,
+        onOpenMetric = ::recordMultiRangeOpenMetric,
     )
     private val streamRedirectResolver = StreamRedirectResolver(httpClient, streamRedirectCache)
     private val upstreamFactory = ResolvingDataSource.Factory(
@@ -455,7 +512,10 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                             hasRenderedFirstReady = true
                             val firstFrameMs = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
                             val kbps = bandwidthTracker.bytesPerSecond() / 1024L
-                            logs.info("player_first_frame", "media=${currentEntry?.id} costMs=$firstFrameMs kbps=$kbps")
+                            val summary = synchronized(startupMetricLock) {
+                                "media=${currentEntry?.id} totalMs=$firstFrameMs redirectMs=$startup302Ms(cached=$startup302Cached) headOpenMs=$startupHeadOpenMs($startupHeadHitMode) tailSeekMs=$startupTailSeekMs(pos=$startupTailSeekPos) kbps=$kbps"
+                            }
+                            logs.info("player_first_frame", summary)
                         }
                     }
                     publish()
@@ -505,11 +565,13 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         autoPlay: Boolean = true,
         queue: List<MediaEntry> = listOf(entry),
         useDiskCache: Boolean = true,
+        enableCloudAcceleration: Boolean = false,
     ): Boolean {
         playbackError.clear()
         val normalizedQueue = normalizeQueue(entry, queue)
         val queueIds = normalizedQueue.map(MediaEntry::id)
         if (currentUseDiskCache == useDiskCache &&
+            currentCloudAcceleration == enableCloudAcceleration &&
             playbackQueueMatches(queueEntries.values.toList(), normalizedQueue) &&
             player.mediaItemCount == queueIds.size
         ) {
@@ -536,9 +598,21 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             redirectRetryMediaId = null
             hasRenderedFirstReady = false
             prepareStartedAtMs = System.currentTimeMillis()
+            synchronized(startupMetricLock) {
+                startup302Logged = false
+                startup302Ms = -1L
+                startup302Cached = false
+                startupHeadOpenLogged = false
+                startupHeadOpenMs = -1L
+                startupHeadHitMode = ""
+                startupTailSeekLogged = false
+                startupTailSeekMs = -1L
+                startupTailSeekPos = -1L
+            }
             bandwidthTracker.reset()
             multiRangeChunkCache.clear()
             currentUseDiskCache = useDiskCache
+            currentCloudAcceleration = enableCloudAcceleration
             currentEntry = entry
             mutableSnapshot.value = PlayerSnapshot(
                 mediaId = entry.id,
@@ -575,16 +649,19 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                     } else {
                         val isHlsStream = mediaMimeType(queued) == MimeTypes.APPLICATION_M3U8 ||
                             StreamRedirectResolver.isHlsUrl(queued.playUrl)
-                        val directUpstreamFactory: DataSource.Factory = if (isHlsStream) {
-                            OkHttpDataSource.Factory(httpClient)
-                                .setUserAgent(STREAM_USER_AGENT)
-                                .setTransferListener(bandwidthTracker)
+                        if (shouldUseCloudAcceleration(enableCloudAcceleration, isHlsStream)) {
+                            ResolvingDataSource.Factory(
+                                multiRangeDataSourceFactory,
+                            ) { spec -> resolveDirectStreamDataSpec(spec, queued.requestHeaders) }
                         } else {
-                            multiRangeDataSourceFactory
+                            // TVBox (HLS / MP4 / spider) and all HLS streams bypass 302 per-segment probe
+                            // and HTTP/1.1 multi-range, keeping HTTP/2 multiplexing and custom site headers.
+                            buildNativeDirectDataSourceFactory(
+                                httpClient = httpClient,
+                                requestHeaders = queued.requestHeaders,
+                                transferListener = bandwidthTracker,
+                            )
                         }
-                        ResolvingDataSource.Factory(
-                            directUpstreamFactory,
-                        ) { spec -> resolveDirectStreamDataSpec(spec, queued.requestHeaders) }
                     }
                     DefaultMediaSourceFactory(factory).createMediaSource(mediaItem(queued))
                 },
@@ -596,7 +673,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             publish()
             logs.info(
                 "player_prepare",
-                "media=${entry.id} kind=${if (entry.isAudio) "audio" else "video"} diskCache=$useDiskCache queue=${normalizedQueue.size} resumeMs=$resumePositionMs autoPlay=$autoPlay",
+                "media=${entry.id} kind=${if (entry.isAudio) "audio" else "video"} diskCache=$useDiskCache cloudAccel=$enableCloudAcceleration queue=${normalizedQueue.size} resumeMs=$resumePositionMs autoPlay=$autoPlay",
             )
         }.onFailure { error ->
             currentEntry = null
@@ -617,6 +694,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         autoPlay: Boolean = true,
         format: String? = null,
         bypassDiskCache: Boolean = true,
+        enableCloudAcceleration: Boolean = false,
     ): Boolean {
         val cleanFormat = if (isHls) {
             "m3u8"
@@ -640,6 +718,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             resumePositionMs = resumePositionMs,
             autoPlay = autoPlay,
             useDiskCache = !bypassDiskCache,
+            enableCloudAcceleration = enableCloudAcceleration,
         )
     }
 
@@ -897,7 +976,25 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         val resolved = if (StreamRedirectResolver.isHlsUrl(originalUrl)) {
             originalUrl
         } else {
-            streamRedirectResolver.resolve(originalUrl, baseHeaders, forceRefresh = forceRefresh)
+            val result = streamRedirectResolver.resolveWithMeta(originalUrl, baseHeaders, forceRefresh = forceRefresh)
+            val shouldLog = synchronized(startupMetricLock) {
+                if (!startup302Logged) {
+                    startup302Logged = true
+                    startup302Ms = result.costMs
+                    startup302Cached = result.cached
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLog) {
+                val elapsed = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
+                logs.info(
+                    "startup_302",
+                    "media=${currentEntry?.id} cached=${result.cached} costMs=${result.costMs} elapsedMs=$elapsed",
+                )
+            }
+            result.url
         }
         val targetHttpUrl = resolved.toHttpUrlOrNull() ?: originHttpUrl
         val mergedHeaders = StreamRedirectResolver.filterHeadersForTarget(
@@ -909,6 +1006,45 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             .setUri(Uri.parse(resolved))
             .setHttpRequestHeaders(mergedHeaders)
             .build()
+    }
+
+    private fun recordMultiRangeOpenMetric(metric: MultiRangeOpenMetric) {
+        val elapsed = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
+        if (metric.position == 0L) {
+            val shouldLog = synchronized(startupMetricLock) {
+                if (!startupHeadOpenLogged) {
+                    startupHeadOpenLogged = true
+                    startupHeadOpenMs = metric.costMs
+                    startupHeadHitMode = metric.hitMode
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLog) {
+                logs.info(
+                    "startup_head_open",
+                    "media=${currentEntry?.id} hit=${metric.hitMode} costMs=${metric.costMs} elapsedMs=$elapsed total=${metric.totalLength}",
+                )
+            }
+        } else {
+            val shouldLog = synchronized(startupMetricLock) {
+                if (!startupTailSeekLogged) {
+                    startupTailSeekLogged = true
+                    startupTailSeekMs = metric.costMs
+                    startupTailSeekPos = metric.position
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLog) {
+                logs.info(
+                    "startup_tail_seek",
+                    "media=${currentEntry?.id} pos=${metric.position} aligned=${metric.aligned} hit=${metric.hitMode} costMs=${metric.costMs} elapsedMs=$elapsed",
+                )
+            }
+        }
     }
 
     private fun resolvePlayEntry(entry: MediaEntry) {
@@ -937,6 +1073,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 return true
             }
         }
+        if (!currentCloudAcceleration) return false
         val playUrl = entry.playUrl
         if (!playUrl.startsWith("http://", ignoreCase = true) &&
             !playUrl.startsWith("https://", ignoreCase = true)
@@ -1022,6 +1159,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         const val RESOLVED_URL_TTL_MS = 300_000L
         const val STARTUP_BUFFER_MS = 600
         const val REBUFFER_PLAYBACK_MS = 1_500
+        const val MULTI_RANGE_POOL_THREADS = 16
         const val MAX_FULL_SHORT_BYTES = 96L * 1024 * 1024
         const val SHORT_PREFIX_BYTES = 24L * 1024 * 1024
         const val LONG_PREFIX_BYTES = 12L * 1024 * 1024
