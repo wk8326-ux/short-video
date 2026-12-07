@@ -448,6 +448,7 @@ internal fun SourceEditorDialog(
         scheme: String,
         host: String,
         portText: String,
+        sourceId: String?,
     ) -> Unit,
     onSave: (
         sourceId: String?,
@@ -786,6 +787,7 @@ internal fun SourceEditorDialog(
                                     scheme,
                                     host,
                                     portText,
+                                    editingSource?.id,
                                 )
                             },
                             enabled = !preflighting && canSubmitCurrentForm,

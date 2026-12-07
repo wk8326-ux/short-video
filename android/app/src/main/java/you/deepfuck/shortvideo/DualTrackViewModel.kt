@@ -13,8 +13,10 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -183,6 +185,8 @@ class DualTrackViewModel internal constructor(
     private var loadMoreJob: Job? = null
     private var searchJob: Job? = null
     private var detailJob: Job? = null
+    private var prewarmKey: String? = null
+    private var prewarmDeferred: Deferred<V1PlayInfo?>? = null
     private var playJob: Job? = null
     private var fallbackUndoJob: Job? = null
     private var toastJob: Job? = null
@@ -204,6 +208,7 @@ class DualTrackViewModel internal constructor(
     }
 
     override fun onCleared() {
+        prewarmDeferred?.cancel()
         playback.setOnPlaybackEndedListener(null)
         super.onCleared()
     }
@@ -659,6 +664,12 @@ class DualTrackViewModel internal constructor(
                         startPositionMs = (autoPlayRecord.positionSec * 1000.0).toLong(),
                         routeId = routeId,
                     )
+                } else {
+                    prewarmPlayback(
+                        detail = detail,
+                        routeId = routeId,
+                        episode = historyRec?.episode ?: 1,
+                    )
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -680,7 +691,14 @@ class DualTrackViewModel internal constructor(
 
     fun closeDetail() {
         detailJob?.cancel()
+        cancelPrewarm()
         mutableState.update { it.copy(detailOpen = false, drawerMode = null) }
+    }
+
+    private fun cancelPrewarm() {
+        prewarmDeferred?.cancel()
+        prewarmDeferred = null
+        prewarmKey = null
     }
 
     fun selectRoute(routeId: String) {
@@ -696,8 +714,40 @@ class DualTrackViewModel internal constructor(
                 isManualSwitch = true,
             )
         } else {
+            val historyRec = mutableState.value.history.firstOrNull { it.itemId == detail.item.id }
+            prewarmPlayback(detail = detail, routeId = routeId, episode = historyRec?.episode ?: 1)
             val routeName = detail.routes.firstOrNull { it.routeId == routeId }?.shortName ?: "新线路"
             showToast("已切换至 $routeName")
+        }
+    }
+
+    private fun prewarmPlayback(detail: V1MediaDetail, routeId: String?, episode: Int) {
+        val targetRoute = routeId?.let { id -> detail.routes.firstOrNull { it.routeId == id } }
+            ?: detail.routes.firstOrNull { !it.isOpenCircuit }
+            ?: return
+        if (!targetRoute.isEmbyTrack && !targetRoute.isAlistTrack) {
+            cancelPrewarm()
+            return
+        }
+        val safeEp = episode.coerceIn(1, targetRoute.episodes.size.coerceAtLeast(1))
+        val newKey = "${detail.item.id}|${targetRoute.routeId}|$safeEp"
+        if (newKey == prewarmKey && prewarmDeferred?.isActive == true) return
+        prewarmDeferred?.cancel()
+        prewarmKey = newKey
+        prewarmDeferred = viewModelScope.async(Dispatchers.IO) {
+            runCatching {
+                val info = engine.playInfo(
+                    itemId = detail.item.id,
+                    routeId = targetRoute.routeId,
+                    episode = safeEp,
+                )
+                playback.prewarmStreamUrl(
+                    url = info.mediaUrl,
+                    headers = info.playbackHeaders,
+                    isHls = info.isHls,
+                )
+                info
+            }.getOrNull()
         }
     }
 
@@ -712,6 +762,11 @@ class DualTrackViewModel internal constructor(
         if (targetRouteId == null) {
             showToast("暂无可用播放线路")
             return
+        }
+        val targetEp = episode.coerceAtLeast(1)
+        val requestedKey = "${detail.item.id}|$targetRouteId|$targetEp"
+        if (prewarmKey != requestedKey) {
+            cancelPrewarm()
         }
         preferences.saveDualTrackSelectedRoute(detail.item.id, targetRouteId)
         if (!isManualSwitch) {
@@ -750,10 +805,16 @@ class DualTrackViewModel internal constructor(
     ) {
         playJob?.cancel()
         playJob = viewModelScope.launch {
+            val startedMs = android.os.SystemClock.elapsedRealtime()
+            val targetKey = "${detail.item.id}|$routeId|$episode"
             try {
-                val info = withContext(Dispatchers.IO) {
-                    engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
-                }
+                val prewarmed = if (prewarmKey == targetKey) prewarmDeferred else null
+                val info = (prewarmed?.let { runCatching { it.await() }.getOrNull() })
+                    ?: withContext(Dispatchers.IO) {
+                        engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
+                    }
+                val resolveCostMs = android.os.SystemClock.elapsedRealtime() - startedMs
+                logs.info("play_info_resolved", "item=${detail.item.id} route=$routeId costMs=$resolveCostMs prewarmed=${prewarmed != null}")
                 if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
 
                 val mediaKey = "${detail.item.id}:$routeId:$episode".hashCode().toLong()
@@ -767,6 +828,8 @@ class DualTrackViewModel internal constructor(
                     resumePositionMs = resumePositionMs,
                     headers = info.playbackHeaders,
                     autoPlay = true,
+                    format = info.format,
+                    bypassDiskCache = true,
                 )
                 if (!started) {
                     throw IllegalStateException("Media3 初始化播放失败")
@@ -1052,6 +1115,7 @@ class DualTrackViewModel internal constructor(
         scheme: String = "http",
         host: String = "",
         portText: String = "",
+        sourceId: String? = null,
     ) {
         viewModelScope.launch {
             mutableState.update { it.copy(preflighting = true, preflightResult = null) }
@@ -1068,6 +1132,7 @@ class DualTrackViewModel internal constructor(
                         scheme = scheme,
                         host = host,
                         portText = portText,
+                        sourceId = sourceId,
                     )
                 }
                 mutableState.update { it.copy(preflighting = false, preflightResult = res) }

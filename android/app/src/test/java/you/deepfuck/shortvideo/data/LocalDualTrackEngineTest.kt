@@ -474,13 +474,21 @@ class LocalDualTrackEngineTest {
         val embyServer = MockWebServer().apply { start() }
         try {
             val reportedProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+            val playbackInfoCalls = java.util.concurrent.atomic.AtomicInteger(0)
             embyServer.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.requestUrl?.encodedPath ?: ""
                     return when {
-                        path == "/emby/Users/AuthenticateByName" -> MockResponse().setBody(
-                            """{"User":{"Id":"eu-1"},"AccessToken":"etok-1","ServerId":"esrv-1"}""",
-                        )
+                        path == "/emby/Users/AuthenticateByName" -> {
+                            val reqBody = org.json.JSONObject(request.body.readUtf8())
+                            if (reqBody.optString("Pw") != "pw") {
+                                MockResponse().setResponseCode(401)
+                            } else {
+                                MockResponse().setBody(
+                                    """{"User":{"Id":"eu-1"},"AccessToken":"etok-1","ServerId":"esrv-1"}""",
+                                )
+                            }
+                        }
                         path == "/emby/System/Info" -> MockResponse().setBody("""{"ServerName":"NAS Emby"}""")
                         path == "/emby/Users/eu-1/Views" -> MockResponse().setBody(
                             """{"Items":[{"Id":"ev-1","Name":"蓝光原盘","CollectionType":"movies"}]}""",
@@ -523,15 +531,18 @@ class LocalDualTrackEngineTest {
                             }
                             """.trimIndent(),
                         )
-                        path == "/emby/Items/e-100/PlaybackInfo" -> MockResponse().setBody(
-                            """
-                            {
-                              "MediaSources": [
-                                {"Id": "ems-1", "Container": "mkv", "SupportsDirectPlay": true, "SupportsDirectStream": true}
-                              ]
-                            }
-                            """.trimIndent(),
-                        )
+                        path == "/emby/Items/e-100/PlaybackInfo" -> {
+                            playbackInfoCalls.incrementAndGet()
+                            MockResponse().setBody(
+                                """
+                                {
+                                  "MediaSources": [
+                                    {"Id": "ems-1", "Container": "mkv", "SupportsDirectPlay": true, "SupportsDirectStream": true}
+                                  ]
+                                }
+                                """.trimIndent(),
+                            )
+                        }
                         path == "/emby/Sessions/Playing/Progress" -> {
                             reportedProgress.set(true)
                             MockResponse().setResponseCode(204)
@@ -602,6 +613,36 @@ class LocalDualTrackEngineTest {
             assertEquals("NAS Emby", embySrc.name)
             assertEquals(embyServer.port, embySrc.port)
 
+            // Edit-mode preflight reuses stored password when sourceId is provided
+            val preflightNoPasswordNoId = engine.preflightSource(
+                provider = "emby",
+                baseUrl = "",
+                rootPath = "/",
+                token = "",
+                username = "tester",
+                password = "",
+                scheme = "http",
+                host = embyServer.hostName,
+                portText = embyServer.port.toString(),
+                sourceId = null,
+            )
+            assertFalse(preflightNoPasswordNoId.ok)
+            assertEquals(401, preflightNoPasswordNoId.statusCode)
+
+            val preflightEditSaved = engine.preflightSource(
+                provider = "emby",
+                baseUrl = "",
+                rootPath = "/",
+                token = "",
+                username = "tester",
+                password = "",
+                scheme = "http",
+                host = embyServer.hostName,
+                portText = embyServer.port.toString(),
+                sourceId = embySrc.id,
+            )
+            assertTrue(preflightEditSaved.ok)
+
             // Redacted export must not leak credentials
             val exported = engine.exportSourceJson(embySrc)
             assertFalse(exported.contains("etok-1"))
@@ -635,7 +676,20 @@ class LocalDualTrackEngineTest {
             val embyRoute = detail.routes.first { it.isEmbyTrack }
             val embyPlay = engine.playInfo(merged.id, embyRoute.routeId, 1)
             assertEquals("direct", embyPlay.playMode)
+            assertEquals("mkv", embyPlay.format)
             assertTrue(embyPlay.mediaUrl.contains("/emby/Videos/e-100/stream.mkv?Static=true"))
+            assertTrue(embyPlay.mediaUrl.contains("MediaSourceId=ems-1"))
+            // Fast direct-play skips blocking synchronous POST /PlaybackInfo when MediaSources metadata was in detail
+            assertEquals(0, playbackInfoCalls.get())
+
+            // Second playInfo hit uses short-lived memory cache without extra HTTP call
+            val embyPlayCached = engine.playInfo(merged.id, embyRoute.routeId, 1)
+            assertEquals(embyPlay.mediaUrl, embyPlayCached.mediaUrl)
+            assertEquals(0, playbackInfoCalls.get())
+
+            // bypassCache falls back to full PlaybackInfo interrogation
+            engine.playInfo(merged.id, embyRoute.routeId, 1, bypassCache = true)
+            assertEquals(1, playbackInfoCalls.get())
 
             engine.reportEmbyPlayback(embyRoute.routeId, 1, 15_000L, isPaused = false, stopped = false)
             assertTrue(reportedProgress.get())

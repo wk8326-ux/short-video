@@ -94,6 +94,7 @@ class LocalDualTrackEngine(
                 val health = resolveEffectiveHealth(store.getHealth(site.id), nowMs())
                 alistExploreCache.clear()
                 tvBoxCategoriesCache.remove(site.id)
+                invalidatePlayInfoCacheForSource(site.id)
                 toV1MediaSource(site, health)
             }
             "emby" -> {
@@ -138,6 +139,7 @@ class LocalDualTrackEngine(
                 }
                 store.updateHealth(saved.id) { it.copy(quality = cleanQuality) }
                 embyCategoriesCache.remove(saved.id)
+                invalidatePlayInfoCacheForSource(saved.id)
                 val health = resolveEffectiveHealth(store.getHealth(saved.id), nowMs())
                 toV1MediaSource(saved, health)
             }
@@ -158,6 +160,7 @@ class LocalDualTrackEngine(
                 store.updateHealth(saved.id) { it.copy(quality = cleanQuality) }
                 alistExploreCache.remove(saved.id)
                 alistCategoriesCache.remove(saved.id)
+                invalidatePlayInfoCacheForSource(saved.id)
                 val health = resolveEffectiveHealth(store.getHealth(saved.id), nowMs())
                 toV1MediaSource(saved, health)
             }
@@ -188,6 +191,7 @@ class LocalDualTrackEngine(
         val removedEmby = store.deleteEmbySource(sourceId)
         if (removedEmby) {
             embyCategoriesCache.remove(sourceId)
+            invalidatePlayInfoCacheForSource(sourceId)
             store.deleteHealth(sourceId)
             return
         }
@@ -195,6 +199,7 @@ class LocalDualTrackEngine(
         if (removedAlist) {
             alistExploreCache.remove(sourceId)
             alistCategoriesCache.remove(sourceId)
+            invalidatePlayInfoCacheForSource(sourceId)
             store.deleteHealth(sourceId)
             return
         }
@@ -204,6 +209,7 @@ class LocalDualTrackEngine(
         }
         tvBoxRepository.removeSource(sourceId)
         tvBoxCategoriesCache.remove(sourceId)
+        invalidatePlayInfoCacheForSource(sourceId)
         store.deleteHealth(sourceId)
     }
 
@@ -305,25 +311,35 @@ class LocalDualTrackEngine(
         scheme: String = "http",
         host: String = "",
         portText: String = "",
+        sourceId: String? = null,
     ): V1PreflightResult {
         val normalized = provider.trim().lowercase(Locale.ROOT)
         if (normalized == "emby") {
+            val savedEmby = sourceId?.takeIf { it.isNotBlank() }?.let(store::getEmbySource)
+            val effectiveUser = username.ifBlank { savedEmby?.username.orEmpty() }
+            val effectivePass = password.ifEmpty { savedEmby?.password.orEmpty() }
             return embyClient.preflight(
                 scheme = scheme,
                 host = host.ifBlank { baseUrl },
                 portText = portText,
-                username = username,
-                password = password,
+                username = effectiveUser,
+                password = effectivePass,
             )
         }
         if (normalized == "alist" || normalized == "openlist") {
+            val savedAlist = sourceId?.takeIf { it.isNotBlank() }?.let(store::getAlistSource)
+            val effectiveToken = token.ifBlank { savedAlist?.token.orEmpty() }
+            val effectiveUser = username.ifBlank { savedAlist?.username.orEmpty() }
+            val effectivePass = password.ifEmpty { savedAlist?.password.orEmpty() }
+            val usedSavedCredentials = (effectiveToken.isNotBlank() || effectiveUser.isNotBlank() || effectivePass.isNotBlank())
+            val effectiveAnon = if (usedSavedCredentials) false else anonymous
             return alistClient.preflight(
                 baseUrl = baseUrl,
                 rootPath = rootPath,
-                token = token,
-                username = username,
-                password = password,
-                anonymous = anonymous,
+                token = effectiveToken,
+                username = effectiveUser,
+                password = effectivePass,
+                anonymous = effectiveAnon,
             )
         }
         return pingTvBoxUrl(baseUrl)
@@ -414,6 +430,7 @@ class LocalDualTrackEngine(
     }
 
     fun reportSourceFailure(sourceId: String) {
+        invalidatePlayInfoCacheForSource(sourceId)
         val now = nowMs()
         store.updateHealth(sourceId) { prev ->
             applyProbeResult(prev, ok = false, latencyMs = 0, nowMs = now)
@@ -1193,11 +1210,23 @@ class LocalDualTrackEngine(
     private val tvBoxRouteBindings = ConcurrentHashMap<String, TvBoxRouteBinding>()
     private val embyRouteBindings = ConcurrentHashMap<String, EmbyRouteBinding>()
     private val activeEmbyMediaSourceByRouteEp = ConcurrentHashMap<String, String>()
+    private val playInfoCache = ConcurrentHashMap<String, CachedPlayInfo>()
+
+    private fun invalidatePlayInfoCacheForSource(sourceId: String) {
+        val iterator = playInfoCache.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value.info.sourceId == sourceId) {
+                iterator.remove()
+            }
+        }
+    }
 
     fun playInfo(
         itemId: String,
         routeId: String? = null,
         episode: Int = 1,
+        bypassCache: Boolean = false,
     ): V1PlayInfo {
         val detail = detailCache[itemId] ?: detail(itemId)
         val selectedRoute = routeId?.let { target ->
@@ -1211,26 +1240,38 @@ class LocalDualTrackEngine(
         val targetEpisode = selectedRoute.episodes.getOrNull(epIndex)
             ?: throw IOException("线路「${selectedRoute.shortName}」没有第 $episode 集")
 
+        val cacheKey = "${detail.item.id}|${selectedRoute.routeId}|${targetEpisode.num}"
+        val now = nowMs()
+        if (!bypassCache) {
+            val cached = playInfoCache[cacheKey]
+            if (cached != null && now - cached.fetchedAtMs <= PLAY_INFO_CACHE_TTL_MS) {
+                return cached.info
+            }
+        } else {
+            playInfoCache.remove(cacheKey)
+        }
+
         val fallbackChain = detail.routes
             .filter { it.routeId != selectedRoute.routeId }
             .map { V1FallbackRouteRef(it.routeId, it.shortName, it.provider) }
 
-        if (selectedRoute.isEmbyTrack) {
+        val resultInfo: V1PlayInfo = if (selectedRoute.isEmbyTrack) {
             val embySource = store.getEmbySource(selectedRoute.sourceId)
                 ?: throw IOException("Emby 片源已被移除")
             val binding = embyRouteBindings[selectedRoute.routeId]
             val target = binding?.episodeTargets?.get(targetEpisode.num)
                 ?: binding?.episodeTargets?.values?.elementAtOrNull(epIndex)
                 ?: EmbyPlayableTarget(targetEpisode.episodeId, null)
-            val resolved = embyClient.resolvePlayInfo(
-                source = embySource,
-                playableItemId = target.playableItemId,
-                preferredMediaSourceId = target.mediaSourceId,
-            )
+            val resolved = (if (!bypassCache) embyClient.buildFastDirectStream(embySource, target) else null)
+                ?: embyClient.resolvePlayInfo(
+                    source = embySource,
+                    playableItemId = target.playableItemId,
+                    preferredMediaSourceId = target.mediaSourceId,
+                )
             resolved.mediaSourceId?.let { msId ->
                 activeEmbyMediaSourceByRouteEp["${selectedRoute.routeId}:${targetEpisode.num}"] = msId
             }
-            return V1PlayInfo(
+            V1PlayInfo(
                 itemId = detail.item.id,
                 routeId = selectedRoute.routeId,
                 sourceId = selectedRoute.sourceId,
@@ -1242,14 +1283,12 @@ class LocalDualTrackEngine(
                 audioTracks = emptyList(),
                 fallbackChain = fallbackChain,
             )
-        }
-
-        if (selectedRoute.isAlistTrack) {
+        } else if (selectedRoute.isAlistTrack) {
             val alistSource = store.getAlistSource(selectedRoute.sourceId)
                 ?: throw IOException("AList 片源已被移除")
             val (rawUrl, headers) = alistClient.resolvePlayUrl(alistSource, targetEpisode.episodeId)
             val format = inferFormatFromUrl(rawUrl)
-            return V1PlayInfo(
+            V1PlayInfo(
                 itemId = detail.item.id,
                 routeId = selectedRoute.routeId,
                 sourceId = selectedRoute.sourceId,
@@ -1261,28 +1300,39 @@ class LocalDualTrackEngine(
                 audioTracks = emptyList(),
                 fallbackChain = fallbackChain,
             )
+        } else {
+            val binding = tvBoxRouteBindings[selectedRoute.routeId]
+                ?: throw IOException("请先重新打开详情页再播放")
+            val episodeId = targetEpisode.episodeId.substringAfterLast(":").toLongOrNull()
+                ?: throw IOException("无效的剧集标识")
+
+            val resolved = tvBoxRepository.resolvePlayback(binding.detail, binding.lineId, episodeId)
+            val rawFmt = resolved.format ?: inferFormatFromUrl(resolved.playUrl)
+            val format = if (rawFmt.equals("m3u8", ignoreCase = true)) "hls" else rawFmt
+            V1PlayInfo(
+                itemId = detail.item.id,
+                routeId = selectedRoute.routeId,
+                sourceId = selectedRoute.sourceId,
+                episode = targetEpisode.num,
+                playMode = "direct",
+                mediaUrl = resolved.playUrl,
+                format = format,
+                playbackHeaders = resolved.requestHeaders,
+                audioTracks = emptyList(),
+                fallbackChain = fallbackChain,
+            )
         }
 
-        val binding = tvBoxRouteBindings[selectedRoute.routeId]
-            ?: throw IOException("请先重新打开详情页再播放")
-        val episodeId = targetEpisode.episodeId.substringAfterLast(":").toLongOrNull()
-            ?: throw IOException("无效的剧集标识")
-
-        val resolved = tvBoxRepository.resolvePlayback(binding.detail, binding.lineId, episodeId)
-        val rawFmt = resolved.format ?: inferFormatFromUrl(resolved.playUrl)
-        val format = if (rawFmt.equals("m3u8", ignoreCase = true)) "hls" else rawFmt
-        return V1PlayInfo(
-            itemId = detail.item.id,
-            routeId = selectedRoute.routeId,
-            sourceId = selectedRoute.sourceId,
-            episode = targetEpisode.num,
-            playMode = "direct",
-            mediaUrl = resolved.playUrl,
-            format = format,
-            playbackHeaders = resolved.requestHeaders,
-            audioTracks = emptyList(),
-            fallbackChain = fallbackChain,
-        )
+        if (playInfoCache.size >= 32) {
+            playInfoCache.entries
+                .filter { now - it.value.fetchedAtMs > PLAY_INFO_CACHE_TTL_MS }
+                .forEach { playInfoCache.remove(it.key) }
+            if (playInfoCache.size >= 32) {
+                playInfoCache.entries.minByOrNull { it.value.fetchedAtMs }?.let { playInfoCache.remove(it.key) }
+            }
+        }
+        playInfoCache[cacheKey] = CachedPlayInfo(resultInfo, now)
+        return resultInfo
     }
 
     fun reportEmbyPlayback(
@@ -1756,6 +1806,11 @@ class LocalDualTrackEngine(
         val savedAtMs: Long,
     )
 
+    private data class CachedPlayInfo(
+        val info: V1PlayInfo,
+        val fetchedAtMs: Long,
+    )
+
     private data class TvBoxRouteBinding(
         val detail: TvBoxDetail,
         val lineId: String,
@@ -1780,6 +1835,7 @@ class LocalDualTrackEngine(
         private const val CIRCUIT_FAIL_THRESHOLD = 3
         private const val CIRCUIT_COOLDOWN_MS = 300_000L
         private const val ALIST_EXPLORE_CACHE_MS = 60_000L
+        private const val PLAY_INFO_CACHE_TTL_MS = 120_000L
         private const val PING_BATCH_TIMEOUT_SECONDS = 12L
         private const val EXPLORE_TIMEOUT_SECONDS = 7L
         private const val SEARCH_TIMEOUT_SECONDS = 7L

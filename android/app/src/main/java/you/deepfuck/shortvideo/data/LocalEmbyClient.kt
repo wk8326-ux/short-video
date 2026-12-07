@@ -57,6 +57,9 @@ data class EmbyBrowsePage(
 data class EmbyPlayableTarget(
     val playableItemId: String,
     val mediaSourceId: String?,
+    val container: String = "",
+    val supportsDirectPlay: Boolean = true,
+    val directStreamUrl: String = "",
 )
 
 data class EmbyResolvedDetail(
@@ -337,6 +340,11 @@ class LocalEmbyClient(
                     targetMap[epNum] = EmbyPlayableTarget(
                         playableItemId = ep.optString("Id"),
                         mediaSourceId = firstMs?.optString("Id")?.takeIf { it.isNotBlank() },
+                        container = firstMs?.optString("Container").orEmpty().trim().lowercase(Locale.ROOT),
+                        supportsDirectPlay = firstMs == null ||
+                            firstMs.optBoolean("SupportsDirectPlay", true) ||
+                            firstMs.optBoolean("SupportsDirectStream", true),
+                        directStreamUrl = firstMs?.optString("DirectStreamUrl").orEmpty().trim(),
                     )
                     V1EpisodeItem(
                         episodeId = ep.optString("Id"),
@@ -375,7 +383,17 @@ class LocalEmbyClient(
                     source.quality.takeIf { it.isNotBlank() && it != "自动" } ?: "1080P",
                 )
                 val routeId = "emby:${source.id}:$embyItemId:${encodeKey(msId ?: "default")}"
-                targetsByRoute[routeId] = mapOf(1 to EmbyPlayableTarget(embyItemId, msId))
+                targetsByRoute[routeId] = mapOf(
+                    1 to EmbyPlayableTarget(
+                        playableItemId = embyItemId,
+                        mediaSourceId = msId,
+                        container = msObj?.optString("Container").orEmpty().trim().lowercase(Locale.ROOT),
+                        supportsDirectPlay = msObj == null ||
+                            msObj.optBoolean("SupportsDirectPlay", true) ||
+                            msObj.optBoolean("SupportsDirectStream", true),
+                        directStreamUrl = msObj?.optString("DirectStreamUrl").orEmpty().trim(),
+                    ),
+                )
                 routes += V1MediaRoute(
                     routeId = routeId,
                     sourceId = source.id,
@@ -397,7 +415,16 @@ class LocalEmbyClient(
                     val qTag = extractQualityFromMediaSource(msObj, "1080P")
                     val verLabel = msObj.optString("Name").trim().ifBlank { qTag }
                     val routeId = "emby:${source.id}:$embyItemId:${encodeKey(msId)}"
-                    targetsByRoute[routeId] = mapOf(1 to EmbyPlayableTarget(embyItemId, msId))
+                    targetsByRoute[routeId] = mapOf(
+                        1 to EmbyPlayableTarget(
+                            playableItemId = embyItemId,
+                            mediaSourceId = msId,
+                            container = msObj.optString("Container").trim().lowercase(Locale.ROOT),
+                            supportsDirectPlay = msObj.optBoolean("SupportsDirectPlay", true) ||
+                                msObj.optBoolean("SupportsDirectStream", true),
+                            directStreamUrl = msObj.optString("DirectStreamUrl").trim(),
+                        ),
+                    )
                     routes += V1MediaRoute(
                         routeId = routeId,
                         sourceId = source.id,
@@ -423,6 +450,40 @@ class LocalEmbyClient(
             cast = cast,
             synopsis = synopsis,
         )
+    }
+
+    /**
+     * Build direct-play stream URL immediately using cached MediaSourceId & active session,
+     * avoiding the blocking synchronous POST /Items/{id}/PlaybackInfo round-trip on every start.
+     */
+    fun buildFastDirectStream(
+        source: LocalEmbySource,
+        target: EmbyPlayableTarget,
+    ): EmbyResolvedStream? {
+        if (!target.supportsDirectPlay) return null
+        val msId = target.mediaSourceId?.takeIf { it.isNotBlank() }
+        if (target.directStreamUrl.isBlank() && msId == null) return null
+
+        val session = authenticate(source)
+        val base = source.serverBaseUrl()
+        val prefix = session.apiPrefix
+        val container = target.container.trim().lowercase(Locale.ROOT)
+        val headers = mapOf(
+            "X-Emby-Token" to session.accessToken,
+            "X-Emby-Authorization" to authHeaderValue(),
+        )
+
+        if (target.directStreamUrl.isNotBlank()) {
+            val abs = toAbsoluteEmbyUrl(base, prefix, target.directStreamUrl, session.accessToken)
+            val fmt = inferContainerFormat(container, abs)
+            return EmbyResolvedStream(abs, fmt, "direct", headers, msId)
+        }
+
+        val extSuffix = if (container.isNotBlank() && container.all { it.isLetterOrDigit() }) ".$container" else ""
+        val streamUrl = "$base$prefix/Videos/${encodeUrl(target.playableItemId)}/stream$extSuffix" +
+            "?Static=true&MediaSourceId=${encodeUrl(msId!!)}&api_key=${encodeUrl(session.accessToken)}"
+        val fmt = inferContainerFormat(container, streamUrl)
+        return EmbyResolvedStream(streamUrl, fmt, "direct", headers, msId)
     }
 
     fun resolvePlayInfo(

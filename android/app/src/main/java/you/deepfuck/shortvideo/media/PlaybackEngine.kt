@@ -16,16 +16,21 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +46,9 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.MediaEntry
 import you.deepfuck.shortvideo.data.MediaSurface
@@ -67,6 +74,8 @@ data class PlayerSnapshot(
     val videoHeight: Int = 0,
     val isReady: Boolean = false,
     val isEnded: Boolean = false,
+    val downloadBytesPerSec: Long = 0L,
+    val bufferReadyPercent: Int = 0,
 )
 
 data class PlaybackEndedEvent(
@@ -150,9 +159,17 @@ internal fun playbackHttpClient(
             request.url.host == backendUrl.host && request.url.port == backendUrl.port
         chain.proceed(request.newBuilder().apply {
             removeHeader("Cookie")
+            val original = chain.call().request().url
+            val sameAsCallOrigin = request.url.scheme == original.scheme &&
+                request.url.host == original.host &&
+                request.url.port == original.port
+            if (!sameAsCallOrigin) {
+                removeHeader("X-Emby-Token")
+                removeHeader("X-Emby-Authorization")
+                removeHeader("Authorization")
+            }
             if (sameOrigin) sessionCookie()?.takeUnless(String::isBlank)?.let { header("Cookie", it) }
             else {
-                val original = chain.call().request().url
                 val fromBackend = original.scheme == backendUrl.scheme && original.host == backendUrl.host && original.port == backendUrl.port
                 if (!fromBackend) request.header("Cookie")?.split(';')?.map(String::trim)
                     ?.filterNot { it.substringBefore('=').equals("short_session", true) }
@@ -162,6 +179,174 @@ internal fun playbackHttpClient(
     }
     .build()
 
+internal const val STREAM_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 MediaVault/2.2"
+
+internal class RealtimeBandwidthTracker(
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val windowMs: Long = 1500L,
+    private val staleAfterMs: Long = 2200L,
+) : TransferListener {
+    private data class Sample(val timestampMs: Long, val bytes: Long)
+
+    private val lock = Any()
+    private val samples = ArrayDeque<Sample>()
+    private var totalSinceReset: Long = 0L
+    private var lastSampleAtMs: Long = 0L
+
+    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+
+    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+
+    override fun onBytesTransferred(
+        source: DataSource,
+        dataSpec: DataSpec,
+        isNetwork: Boolean,
+        bytesTransferred: Int,
+    ) {
+        if (!isNetwork || bytesTransferred <= 0) return
+        val now = clockMs()
+        synchronized(lock) {
+            totalSinceReset += bytesTransferred.toLong()
+            lastSampleAtMs = now
+            samples.addLast(Sample(now, bytesTransferred.toLong()))
+            pruneLocked(now)
+        }
+    }
+
+    override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+
+    fun bytesPerSecond(): Long {
+        val now = clockMs()
+        synchronized(lock) {
+            pruneLocked(now)
+            if (samples.isEmpty() || now - lastSampleAtMs > staleAfterMs) return 0L
+            val sumBytes = samples.sumOf { it.bytes }
+            if (sumBytes <= 0L) return 0L
+            val oldest = samples.first().timestampMs
+            val spanMs = (now - oldest).coerceAtLeast(350L)
+            return (sumBytes * 1000L) / spanMs
+        }
+    }
+
+    fun transferredBytes(): Long = synchronized(lock) { totalSinceReset }
+
+    fun reset() {
+        synchronized(lock) {
+            samples.clear()
+            totalSinceReset = 0L
+            lastSampleAtMs = 0L
+        }
+    }
+
+    private fun pruneLocked(nowMs: Long) {
+        while (samples.isNotEmpty() && nowMs - samples.first().timestampMs > windowMs) {
+            samples.removeFirst()
+        }
+    }
+}
+
+internal class StreamRedirectResolver(
+    client: OkHttpClient,
+    private val cache: ResolvedPlayUrlCache,
+    private val maxRedirects: Int = 5,
+) {
+    private val noRedirectClient: OkHttpClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    fun resolve(
+        originalUrl: String,
+        requestHeaders: Map<String, String> = emptyMap(),
+        forceRefresh: Boolean = false,
+    ): String {
+        if (isHlsUrl(originalUrl)) return originalUrl
+        val originUrl = originalUrl.toHttpUrlOrNull() ?: return originalUrl
+        if (originUrl.scheme !in setOf("http", "https")) return originalUrl
+        if (forceRefresh) cache.invalidate(originalUrl)
+        return runCatching {
+            cache.resolve(originalUrl) {
+                followRedirectsOnce(originUrl, requestHeaders)
+            }
+        }.getOrDefault(originalUrl)
+    }
+
+    fun invalidate(originalUrl: String) {
+        cache.invalidate(originalUrl)
+    }
+
+    private fun followRedirectsOnce(
+        originUrl: HttpUrl,
+        requestHeaders: Map<String, String>,
+    ): String {
+        var currentUrl = originUrl
+        repeat(maxRedirects) {
+            val filteredHeaders = filterHeadersForTarget(originUrl, currentUrl, requestHeaders)
+            val reqBuilder = Request.Builder()
+                .url(currentUrl)
+                .get()
+                .header("Range", "bytes=0-0")
+            var hasUserAgent = false
+            filteredHeaders.forEach { (key, value) ->
+                if (key.equals("User-Agent", ignoreCase = true) && value.isNotBlank()) {
+                    hasUserAgent = true
+                }
+                if (!key.equals("Range", ignoreCase = true) && value.isNotBlank()) {
+                    reqBuilder.header(key, value)
+                }
+            }
+            if (!hasUserAgent) {
+                reqBuilder.header("User-Agent", STREAM_USER_AGENT)
+            }
+            noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val code = resp.code
+                val location = resp.header("Location")?.trim().orEmpty()
+                if (code in setOf(301, 302, 303, 307, 308) && location.isNotEmpty()) {
+                    currentUrl = currentUrl.resolve(location) ?: return currentUrl.toString()
+                } else {
+                    return currentUrl.toString()
+                }
+            }
+        }
+        return currentUrl.toString()
+    }
+
+    companion object {
+        private val SENSITIVE_CROSS_ORIGIN_HEADERS = setOf(
+            "x-emby-token",
+            "x-emby-authorization",
+            "authorization",
+            "cookie",
+        )
+
+        fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+            a.scheme.equals(b.scheme, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                a.port == b.port
+
+        fun filterHeadersForTarget(
+            originalUrl: HttpUrl,
+            targetUrl: HttpUrl,
+            headers: Map<String, String>,
+        ): Map<String, String> {
+            if (headers.isEmpty() || sameOrigin(originalUrl, targetUrl)) return headers
+            return headers.filterKeys { key ->
+                key.lowercase(Locale.ROOT) !in SENSITIVE_CROSS_ORIGIN_HEADERS
+            }
+        }
+
+        fun isHlsUrl(url: String): Boolean {
+            val path = url.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.ROOT)
+                ?: url.substringBefore('?').lowercase(Locale.ROOT)
+            return path.endsWith(".m3u8") || path.endsWith(".m3u")
+        }
+    }
+}
+
 class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -169,8 +354,13 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val cache = MediaCacheStore.get(context)
     private val cacheKeyFactory = StableCacheKeyFactory()
     private val resolvedPlayUrls = ResolvedPlayUrlCache(ttlMs = RESOLVED_URL_TTL_MS)
+    private val streamRedirectCache = ResolvedPlayUrlCache(ttlMs = RESOLVED_URL_TTL_MS, maxEntries = 96)
     private val forceRefreshMediaIds = ConcurrentHashMap.newKeySet<Long>()
+    private val forceRefreshStreamUrls = ConcurrentHashMap.newKeySet<String>()
     private var currentEntry: MediaEntry? = null
+    private var currentUseDiskCache: Boolean = true
+    private var hasRenderedFirstReady: Boolean = false
+    private var prepareStartedAtMs: Long = 0L
     private val queueEntries = linkedMapOf<Long, MediaEntry>()
     private var prefetchJob: Job? = null
     private val prefetchLock = Any()
@@ -184,8 +374,12 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
 
     private val playbackPreferences = PlaybackPreferences(context.applicationContext)
     private val httpClient = playbackHttpClient({ playbackPreferences.sessionCookie })
+    private val bandwidthTracker = RealtimeBandwidthTracker()
+    private val streamRedirectResolver = StreamRedirectResolver(httpClient, streamRedirectCache)
     private val upstreamFactory = ResolvingDataSource.Factory(
-        OkHttpDataSource.Factory(httpClient),
+        OkHttpDataSource.Factory(httpClient)
+            .setUserAgent(STREAM_USER_AGENT)
+            .setTransferListener(bandwidthTracker),
     ) { dataSpec -> resolveDataSpec(dataSpec) }
 
     val cacheDataSourceFactory: CacheDataSource.Factory = CacheDataSource.Factory()
@@ -194,14 +388,28 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         .setUpstreamDataSourceFactory(upstreamFactory)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
+    private val loadControl: DefaultLoadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            25_000,               // minBufferMs
+            50_000,               // maxBufferMs
+            STARTUP_BUFFER_MS,    // bufferForPlaybackMs: faster first frame
+            REBUFFER_PLAYBACK_MS, // bufferForPlaybackAfterRebufferMs: faster seek recovery
+        )
+        .setTargetBufferBytes(64 * 1024 * 1024)
+        .setPrioritizeTimeOverSizeThresholds(false)
+        .setBackBuffer(15_000, true)
+        .build()
+
     val player: ExoPlayer = ExoPlayer.Builder(
         context, DefaultRenderersFactory(context).setEnableDecoderFallback(true),
     )
+        .setLoadControl(loadControl)
         .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .setMaxSeekToPreviousPositionMs(Long.MAX_VALUE)
         .build()
         .apply {
+            setSeekParameters(SeekParameters.CLOSEST_SYNC)
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
         }
@@ -213,7 +421,15 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         player.addListener(
             object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY) playbackError.clear()
+                    if (playbackState == Player.STATE_READY) {
+                        playbackError.clear()
+                        if (!hasRenderedFirstReady && currentEntry != null) {
+                            hasRenderedFirstReady = true
+                            val firstFrameMs = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
+                            val kbps = bandwidthTracker.bytesPerSecond() / 1024L
+                            logs.info("player_first_frame", "media=${currentEntry?.id} costMs=$firstFrameMs kbps=$kbps")
+                        }
+                    }
                     publish()
                     if (playbackState == Player.STATE_ENDED && player.playbackState == Player.STATE_ENDED) {
                         playbackIdentity.endedEvent()?.let { onPlaybackEnded?.invoke(it) }
@@ -260,11 +476,15 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         resumePositionMs: Long,
         autoPlay: Boolean = true,
         queue: List<MediaEntry> = listOf(entry),
+        useDiskCache: Boolean = true,
     ): Boolean {
         playbackError.clear()
         val normalizedQueue = normalizeQueue(entry, queue)
         val queueIds = normalizedQueue.map(MediaEntry::id)
-        if (playbackQueueMatches(queueEntries.values.toList(), normalizedQueue) && player.mediaItemCount == queueIds.size) {
+        if (currentUseDiskCache == useDiskCache &&
+            playbackQueueMatches(queueEntries.values.toList(), normalizedQueue) &&
+            player.mediaItemCount == queueIds.size
+        ) {
             return runCatching {
                 normalizedQueue.forEach { queueEntries[it.id] = it }
                 val targetIndex = normalizedQueue.indexOfFirst { it.id == entry.id }
@@ -286,18 +506,35 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         return runCatching {
             playbackIdentity.activate(entry.id)
             redirectRetryMediaId = null
+            hasRenderedFirstReady = false
+            prepareStartedAtMs = System.currentTimeMillis()
+            bandwidthTracker.reset()
+            currentUseDiskCache = useDiskCache
             currentEntry = entry
             queueEntries.clear()
             normalizedQueue.forEach { queueEntries[it.id] = it }
             val startIndex = normalizedQueue.indexOfFirst { it.id == entry.id }
             player.setMediaSources(
                 normalizedQueue.map { queued ->
-                    val factory = if (queued.requestHeaders.isEmpty()) cacheDataSourceFactory else CacheDataSource.Factory()
-                        .setCache(cache).setCacheKeyFactory(cacheKeyFactory)
-                        .setUpstreamDataSourceFactory(ResolvingDataSource.Factory(
-                            OkHttpDataSource.Factory(httpClient).setDefaultRequestProperties(queued.requestHeaders),
-                        ) { spec -> resolveDataSpec(spec) })
-                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    val factory: DataSource.Factory = if (useDiskCache) {
+                        if (queued.requestHeaders.isEmpty()) cacheDataSourceFactory else CacheDataSource.Factory()
+                            .setCache(cache).setCacheKeyFactory(cacheKeyFactory)
+                            .setUpstreamDataSourceFactory(
+                                ResolvingDataSource.Factory(
+                                    OkHttpDataSource.Factory(httpClient)
+                                        .setUserAgent(STREAM_USER_AGENT)
+                                        .setTransferListener(bandwidthTracker)
+                                        .setDefaultRequestProperties(queued.requestHeaders),
+                                ) { spec -> resolveDataSpec(spec) },
+                            )
+                            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    } else {
+                        ResolvingDataSource.Factory(
+                            OkHttpDataSource.Factory(httpClient)
+                                .setUserAgent(STREAM_USER_AGENT)
+                                .setTransferListener(bandwidthTracker),
+                        ) { spec -> resolveDirectStreamDataSpec(spec, queued.requestHeaders) }
+                    }
                     DefaultMediaSourceFactory(factory).createMediaSource(mediaItem(queued))
                 },
                 startIndex,
@@ -308,7 +545,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             publish()
             logs.info(
                 "player_prepare",
-                "media=${entry.id} kind=${if (entry.isAudio) "audio" else "video"} queue=${normalizedQueue.size} resumeMs=$resumePositionMs autoPlay=$autoPlay",
+                "media=${entry.id} kind=${if (entry.isAudio) "audio" else "video"} diskCache=$useDiskCache queue=${normalizedQueue.size} resumeMs=$resumePositionMs autoPlay=$autoPlay",
             )
         }.onFailure { error ->
             currentEntry = null
@@ -327,7 +564,14 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         resumePositionMs: Long,
         headers: Map<String, String> = emptyMap(),
         autoPlay: Boolean = true,
+        format: String? = null,
+        bypassDiskCache: Boolean = true,
     ): Boolean {
+        val cleanFormat = if (isHls) {
+            "m3u8"
+        } else {
+            format?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() && it != "unknown" }
+        }
         val entry = MediaEntry(
             id = mediaKey,
             title = title,
@@ -336,11 +580,25 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             durationSeconds = null,
             playUrl = url,
             posterUrl = null,
-            format = if (isHls) "m3u8" else "mp4",
+            format = cleanFormat,
             kind = "video",
             requestHeaders = headers,
         )
-        return play(entry = entry, resumePositionMs = resumePositionMs, autoPlay = autoPlay)
+        return play(
+            entry = entry,
+            resumePositionMs = resumePositionMs,
+            autoPlay = autoPlay,
+            useDiskCache = !bypassDiskCache,
+        )
+    }
+
+    fun prewarmStreamUrl(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        isHls: Boolean = false,
+    ) {
+        if (url.isBlank() || isHls) return
+        streamRedirectResolver.resolve(url, headers, forceRefresh = false)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -575,6 +833,31 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         return dataSpec.withUri(Uri.parse(resolved))
     }
 
+    private fun resolveDirectStreamDataSpec(
+        dataSpec: DataSpec,
+        baseHeaders: Map<String, String>,
+    ): DataSpec {
+        val uri = dataSpec.uri
+        val originalUrl = uri.toString()
+        val originHttpUrl = originalUrl.toHttpUrlOrNull() ?: return dataSpec
+        val forceRefresh = forceRefreshStreamUrls.remove(originalUrl)
+        val resolved = if (StreamRedirectResolver.isHlsUrl(originalUrl)) {
+            originalUrl
+        } else {
+            streamRedirectResolver.resolve(originalUrl, baseHeaders, forceRefresh = forceRefresh)
+        }
+        val targetHttpUrl = resolved.toHttpUrlOrNull() ?: originHttpUrl
+        val mergedHeaders = StreamRedirectResolver.filterHeadersForTarget(
+            originalUrl = originHttpUrl,
+            targetUrl = targetHttpUrl,
+            headers = baseHeaders,
+        )
+        return dataSpec.buildUpon()
+            .setUri(Uri.parse(resolved))
+            .setHttpRequestHeaders(mergedHeaders)
+            .build()
+    }
+
     private fun resolvePlayEntry(entry: MediaEntry) {
         resolveDataSpec(playbackDataSpec(entry))
     }
@@ -583,19 +866,39 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         val entry = currentEntry ?: return false
         val dataSpec = playbackDataSpec(entry)
         val uri = dataSpec.uri
-        if (!uri.scheme.equals("https", ignoreCase = true) ||
-            !uri.host.equals("short.deepfuck.you", ignoreCase = true) ||
-            uri.port !in setOf(-1, 443) || uri.userInfo != null
+        if (uri.scheme.equals("https", ignoreCase = true) &&
+            uri.host.equals("short.deepfuck.you", ignoreCase = true) &&
+            uri.port in setOf(-1, 443) &&
+            uri.userInfo == null
+        ) {
+            val mediaId = PLAY_PATH.matchEntire(uri.path.orEmpty())?.groupValues?.get(1)?.toLongOrNull()
+            if (mediaId != null && redirectRetryMediaId != mediaId && error.isRetryableRedirectFailure()) {
+                redirectRetryMediaId = mediaId
+                resolvedPlayUrls.invalidate(cacheKeyFactory.buildCacheKey(dataSpec))
+                forceRefreshMediaIds.add(mediaId)
+                logs.info("player_redirect_retry", "media=$mediaId code=${error.errorCodeName}")
+                val resumePlayback = player.playWhenReady
+                playbackError.clear()
+                player.prepare()
+                player.playWhenReady = resumePlayback
+                return true
+            }
+        }
+        val playUrl = entry.playUrl
+        if (!playUrl.startsWith("http://", ignoreCase = true) &&
+            !playUrl.startsWith("https://", ignoreCase = true)
         ) return false
-        val mediaId = PLAY_PATH.matchEntire(uri.path.orEmpty())?.groupValues?.get(1)?.toLongOrNull()
-            ?: return false
-        if (redirectRetryMediaId == mediaId || !error.isRetryableRedirectFailure()) return false
-        redirectRetryMediaId = mediaId
-        resolvedPlayUrls.invalidate(cacheKeyFactory.buildCacheKey(dataSpec))
-        forceRefreshMediaIds.add(mediaId)
-        logs.info("player_redirect_retry", "media=$mediaId code=${error.errorCodeName}")
+        if (StreamRedirectResolver.isHlsUrl(playUrl)) return false
+        if (redirectRetryMediaId == entry.id || !error.isRetryableRedirectFailure()) return false
+
+        redirectRetryMediaId = entry.id
+        streamRedirectResolver.invalidate(playUrl)
+        forceRefreshStreamUrls.add(playUrl)
+        val resumePosition = player.currentPosition.coerceAtLeast(0L)
         val resumePlayback = player.playWhenReady
+        logs.info("stream_redirect_retry", "media=${entry.id} code=${error.errorCodeName}")
         playbackError.clear()
+        player.seekTo(resumePosition)
         player.prepare()
         player.playWhenReady = resumePlayback
         return true
@@ -623,20 +926,34 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         playbackError.record(error)
         val entry = currentEntry
         val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val posMs = player.currentPosition.coerceAtLeast(0L)
+        val bufferedPosMs = player.bufferedPosition.coerceAtLeast(0L)
+        val aheadMs = (bufferedPosMs - posMs).coerceAtLeast(0L)
+        val targetBufferMs = if (hasRenderedFirstReady) REBUFFER_PLAYBACK_MS.toLong() else STARTUP_BUFFER_MS.toLong()
+        val isBufferingNow = player.playbackState == Player.STATE_BUFFERING
+        val speedBps = bandwidthTracker.bytesPerSecond()
+        val downloadedTotal = bandwidthTracker.transferredBytes()
+        val readyPct = when {
+            player.playbackState == Player.STATE_READY -> 100
+            !isBufferingNow && player.playbackState == Player.STATE_IDLE -> 0
+            aheadMs > 0L -> ((aheadMs * 100L) / targetBufferMs).toInt().coerceIn(5, 99)
+            downloadedTotal > 0L -> (5 + (downloadedTotal / (256L * 1024L)).toInt() * 5).coerceIn(5, 35)
+            else -> 0
+        }
         mutableSnapshot.value = PlayerSnapshot(
             mediaId = entry?.id,
             title = entry?.title.orEmpty(),
             isAudio = entry?.isAudio == true,
             isPlaying = player.isPlaying,
             playWhenReady = player.playWhenReady,
-            isBuffering = player.playbackState == Player.STATE_BUFFERING,
+            isBuffering = isBufferingNow,
             volume = volumeFractionForIndex(
                 audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
                 audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
             ),
-            positionMs = player.currentPosition.coerceAtLeast(0L),
+            positionMs = posMs,
             durationMs = duration,
-            bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
+            bufferedMs = bufferedPosMs,
             error = playbackError.error,
             playbackSpeed = player.playbackParameters.speed,
             bufferedPercentage = player.bufferedPercentage.coerceIn(0, 100),
@@ -644,12 +961,16 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             videoHeight = player.videoSize.height,
             isReady = player.playbackState == Player.STATE_READY,
             isEnded = player.playbackState == Player.STATE_ENDED,
+            downloadBytesPerSec = speedBps,
+            bufferReadyPercent = readyPct,
         )
     }
 
     private companion object {
         val PLAY_PATH = Regex("^/api/videos/(\\d+)/play$")
-        const val RESOLVED_URL_TTL_MS = 480_000L
+        const val RESOLVED_URL_TTL_MS = 300_000L
+        const val STARTUP_BUFFER_MS = 600
+        const val REBUFFER_PLAYBACK_MS = 1_500
         const val MAX_FULL_SHORT_BYTES = 96L * 1024 * 1024
         const val SHORT_PREFIX_BYTES = 24L * 1024 * 1024
         const val LONG_PREFIX_BYTES = 12L * 1024 * 1024

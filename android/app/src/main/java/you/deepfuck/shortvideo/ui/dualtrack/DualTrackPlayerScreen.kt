@@ -385,35 +385,50 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Preparing / Buffering / Source switching / Fallback overlay
+            // Compact single-line status pill during Preparing / Buffering / Source switching
             val showLoadingOverlay = playerState in setOf(
                 V1PlayerMachineState.PREPARING,
                 V1PlayerMachineState.BUFFERING,
                 V1PlayerMachineState.SOURCE_SWITCHING,
             )
             if (showLoadingOverlay) {
-                Column(
+                val speedText = formatTransferSpeed(snapshot.downloadBytesPerSec)
+                val pillLabel = when (playerState) {
+                    V1PlayerMachineState.SOURCE_SWITCHING ->
+                        if (speedText.isNotEmpty()) "切源中 · $speedText" else "切源中..."
+                    V1PlayerMachineState.BUFFERING -> {
+                        val pct = snapshot.bufferReadyPercent.coerceIn(0, 99)
+                        if (speedText.isNotEmpty()) "缓冲 $pct% · $speedText" else "缓冲 $pct%"
+                    }
+                    else -> {
+                        val base = when {
+                            snapshot.bufferReadyPercent > 0 -> "加载 ${snapshot.bufferReadyPercent.coerceIn(0, 99)}%"
+                            statusText.contains("切换") -> "切源中"
+                            else -> "加载中"
+                        }
+                        if (speedText.isNotEmpty()) "$base · $speedText" else base
+                    }
+                }
+                Row(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.7f))
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(14.dp),
                         color = Color.White,
-                        strokeWidth = 2.5.dp,
+                        strokeWidth = 1.8.dp,
                     )
                     Text(
-                        text = when (playerState) {
-                            V1PlayerMachineState.SOURCE_SWITCHING -> "正在切源并保持当前进度..."
-                            V1PlayerMachineState.BUFFERING -> "正在缓冲 (${snapshot.bufferedPercentage}%)..."
-                            else -> statusText.ifBlank { "正在准备播放..." }
-                        },
+                        text = pillLabel,
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
                     )
                 }
             }
@@ -980,4 +995,10 @@ private tailrec fun findActivityWindow(context: Context): Window? = when (contex
 private fun currentWindowBrightness(window: Window?): Float {
     val raw = window?.attributes?.screenBrightness ?: -1f
     return if (raw in 0.05f..1.0f) raw else 0.7f
+}
+
+private fun formatTransferSpeed(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+    bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} KB/s"
+    else -> ""
 }
