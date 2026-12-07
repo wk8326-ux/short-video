@@ -60,6 +60,7 @@ data class EmbyPlayableTarget(
     val container: String = "",
     val supportsDirectPlay: Boolean = true,
     val directStreamUrl: String = "",
+    val externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
 )
 
 data class EmbyResolvedDetail(
@@ -68,6 +69,12 @@ data class EmbyResolvedDetail(
     val director: String,
     val cast: String,
     val synopsis: String,
+    val people: List<V1PersonItem> = emptyList(),
+    val mediaSpecs: List<String> = emptyList(),
+    val officialRating: String = "",
+    val resumeEpisode: Int? = null,
+    val resumePositionSec: Double = 0.0,
+    val resumeRouteId: String? = null,
 )
 
 data class EmbyResolvedStream(
@@ -76,6 +83,7 @@ data class EmbyResolvedStream(
     val playMode: String,
     val headers: Map<String, String>,
     val mediaSourceId: String?,
+    val externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
 )
 
 /**
@@ -273,9 +281,22 @@ class LocalEmbyClient(
         val itemObj = executeWithSession(source) { session ->
             "/Users/${session.userId}/Items/${encodeUrl(embyItemId)}?Fields=${encodeUrl(ITEM_FIELDS)}"
         }
+        val activeSession = currentSession(source)
+        val base = source.serverBaseUrl()
+        val prefix = activeSession.apiPrefix
         val itemType = itemObj.optString("Type", "Movie")
         val synopsis = itemObj.optString("Overview", "").trim()
+        val officialRating = itemObj.optString("OfficialRating", "").trim()
         val (director, cast) = extractPeople(itemObj.optJSONArray("People"))
+        val peopleItems = extractPeopleItems(itemObj.optJSONArray("People"), base, prefix)
+        var mediaSpecs = extractMediaSpecs(
+            itemObj.optJSONArray("MediaSources")?.optJSONObject(0),
+            ticksToSeconds(itemObj.optLong("RunTimeTicks", 0L)),
+        )
+        var resumeEpisode: Int? = null
+        var resumePositionSec = 0.0
+        var resumeRouteId: String? = null
+        var bestResumeDate = ""
         val routes = mutableListOf<V1MediaRoute>()
         val targetsByRoute = mutableMapOf<String, Map<Int, EmbyPlayableTarget>>()
 
@@ -299,7 +320,7 @@ class LocalEmbyClient(
             }
 
             val episodesResp = executeWithSession(source) { session ->
-                "/Shows/${encodeUrl(embyItemId)}/Episodes?UserId=${session.userId}&Fields=${encodeUrl("Overview,MediaSources,RunTimeTicks")}"
+                "/Shows/${encodeUrl(embyItemId)}/Episodes?UserId=${session.userId}&Fields=${encodeUrl("Overview,MediaSources,RunTimeTicks,UserData,ImageTags")}"
             }
             val epArr = episodesResp.optJSONArray("Items") ?: JSONArray()
             val episodesBySeason = linkedMapOf<String, MutableList<JSONObject>>()
@@ -337,22 +358,53 @@ class LocalEmbyClient(
                     if (idx == 0) {
                         firstQuality = extractQualityFromMediaSource(firstMs, firstQuality)
                     }
-                    val durationSec = ticksToSeconds(ep.optLong("RunTimeTicks", 0L)).coerceAtLeast(60)
+                    val epId = ep.optString("Id")
+                    val durationSec = ticksToSeconds(ep.optLong("RunTimeTicks", 0L))
+                    val epOverview = ep.optString("Overview", "").trim()
+                    val epPrimaryTag = ep.optJSONObject("ImageTags")?.optString("Primary")?.takeIf { it.isNotBlank() }
+                    val epThumbUrl = if (epPrimaryTag != null && epId.isNotBlank()) {
+                        "$base$prefix/Items/${encodeUrl(epId)}/Images/Primary?maxWidth=480&quality=85&tag=${encodeUrl(epPrimaryTag)}"
+                    } else {
+                        ""
+                    }
+                    val epUserData = ep.optJSONObject("UserData")
+                    val epResumeSec = (epUserData?.optLong("PlaybackPositionTicks", 0L) ?: 0L) / 10_000_000.0
+                    val epLastPlayed = epUserData?.optString("LastPlayedDate", "").orEmpty()
+                    val epExtSubs = extractExternalSubtitles(
+                        base = base,
+                        prefix = prefix,
+                        token = activeSession.accessToken,
+                        itemId = epId,
+                        msObj = firstMs,
+                    )
+                    if (mediaSpecs.isEmpty() && firstMs != null) {
+                        mediaSpecs = extractMediaSpecs(firstMs, durationSec)
+                    }
                     targetMap[epNum] = EmbyPlayableTarget(
-                        playableItemId = ep.optString("Id"),
+                        playableItemId = epId,
                         mediaSourceId = firstMs?.optString("Id")?.takeIf { it.isNotBlank() },
                         container = firstMs?.optString("Container").orEmpty().trim().lowercase(Locale.ROOT),
                         supportsDirectPlay = firstMs == null ||
                             firstMs.optBoolean("SupportsDirectPlay", true) ||
                             firstMs.optBoolean("SupportsDirectStream", true),
                         directStreamUrl = firstMs?.optString("DirectStreamUrl").orEmpty().trim(),
+                        externalSubtitles = epExtSubs,
                     )
+                    if (epResumeSec >= 10.0 && (resumeEpisode == null || epLastPlayed >= bestResumeDate)) {
+                        bestResumeDate = epLastPlayed
+                        resumeEpisode = epNum
+                        resumePositionSec = epResumeSec
+                        resumeRouteId = "emby:${source.id}:$embyItemId:${encodeKey(seasonKey)}"
+                    }
                     V1EpisodeItem(
-                        episodeId = ep.optString("Id"),
+                        episodeId = epId,
                         num = epNum,
                         name = if (sortedEps.size <= 1) "正片" else "第${rawIndex}集",
                         title = label,
                         duration = durationSec,
+                        overview = epOverview,
+                        thumbUrl = epThumbUrl,
+                        resumePositionSec = epResumeSec,
                     )
                 }
                 val routeId = "emby:${source.id}:$embyItemId:${encodeKey(seasonKey)}"
@@ -374,7 +426,8 @@ class LocalEmbyClient(
             }
         } else {
             val mediaSources = itemObj.optJSONArray("MediaSources")
-            val durationSec = ticksToSeconds(itemObj.optLong("RunTimeTicks", 0L)).coerceAtLeast(60)
+            val durationSec = ticksToSeconds(itemObj.optLong("RunTimeTicks", 0L))
+            val movieResumeSec = (itemObj.optJSONObject("UserData")?.optLong("PlaybackPositionTicks", 0L) ?: 0L) / 10_000_000.0
             val count = mediaSources?.length() ?: 0
             if (count <= 1) {
                 val msObj = mediaSources?.optJSONObject(0)
@@ -383,7 +436,13 @@ class LocalEmbyClient(
                     msObj,
                     source.quality.takeIf { it.isNotBlank() && it != "自动" } ?: "1080P",
                 )
+                val extSubs = extractExternalSubtitles(base, prefix, activeSession.accessToken, embyItemId, msObj)
                 val routeId = "emby:${source.id}:$embyItemId:${encodeKey(msId ?: "default")}"
+                if (movieResumeSec >= 10.0) {
+                    resumeEpisode = 1
+                    resumePositionSec = movieResumeSec
+                    resumeRouteId = routeId
+                }
                 targetsByRoute[routeId] = mapOf(
                     1 to EmbyPlayableTarget(
                         playableItemId = embyItemId,
@@ -393,6 +452,7 @@ class LocalEmbyClient(
                             msObj.optBoolean("SupportsDirectPlay", true) ||
                             msObj.optBoolean("SupportsDirectStream", true),
                         directStreamUrl = msObj?.optString("DirectStreamUrl").orEmpty().trim(),
+                        externalSubtitles = extSubs,
                     ),
                 )
                 routes += V1MediaRoute(
@@ -407,7 +467,16 @@ class LocalEmbyClient(
                     circuit = circuit,
                     health = healthBadge,
                     isDefault = false,
-                    episodes = listOf(V1EpisodeItem(embyItemId, 1, "正片", "正片", durationSec)),
+                    episodes = listOf(
+                        V1EpisodeItem(
+                            episodeId = embyItemId,
+                            num = 1,
+                            name = "正片",
+                            title = "正片",
+                            duration = durationSec,
+                            resumePositionSec = movieResumeSec,
+                        ),
+                    ),
                 )
             } else {
                 for (i in 0 until count) {
@@ -415,7 +484,13 @@ class LocalEmbyClient(
                     val msId = msObj.optString("Id").ifBlank { "v_$i" }
                     val qTag = extractQualityFromMediaSource(msObj, "1080P")
                     val verLabel = msObj.optString("Name").trim().ifBlank { qTag }
+                    val extSubs = extractExternalSubtitles(base, prefix, activeSession.accessToken, embyItemId, msObj)
                     val routeId = "emby:${source.id}:$embyItemId:${encodeKey(msId)}"
+                    if (i == 0 && movieResumeSec >= 10.0) {
+                        resumeEpisode = 1
+                        resumePositionSec = movieResumeSec
+                        resumeRouteId = routeId
+                    }
                     targetsByRoute[routeId] = mapOf(
                         1 to EmbyPlayableTarget(
                             playableItemId = embyItemId,
@@ -424,6 +499,7 @@ class LocalEmbyClient(
                             supportsDirectPlay = msObj.optBoolean("SupportsDirectPlay", true) ||
                                 msObj.optBoolean("SupportsDirectStream", true),
                             directStreamUrl = msObj.optString("DirectStreamUrl").trim(),
+                            externalSubtitles = extSubs,
                         ),
                     )
                     routes += V1MediaRoute(
@@ -450,6 +526,12 @@ class LocalEmbyClient(
             director = director,
             cast = cast,
             synopsis = synopsis,
+            people = peopleItems,
+            mediaSpecs = mediaSpecs,
+            officialRating = officialRating,
+            resumeEpisode = resumeEpisode,
+            resumePositionSec = resumePositionSec,
+            resumeRouteId = resumeRouteId,
         )
     }
 
@@ -477,14 +559,14 @@ class LocalEmbyClient(
         if (target.directStreamUrl.isNotBlank()) {
             val abs = toAbsoluteEmbyUrl(base, prefix, target.directStreamUrl, session.accessToken)
             val fmt = inferContainerFormat(container, abs)
-            return EmbyResolvedStream(abs, fmt, "direct", headers, msId)
+            return EmbyResolvedStream(abs, fmt, "direct", headers, msId, target.externalSubtitles)
         }
 
         val extSuffix = if (container.isNotBlank() && container.all { it.isLetterOrDigit() }) ".$container" else ""
         val streamUrl = "$base$prefix/Videos/${encodeUrl(target.playableItemId)}/stream$extSuffix" +
             "?Static=true&MediaSourceId=${encodeUrl(msId!!)}&api_key=${encodeUrl(session.accessToken)}"
         val fmt = inferContainerFormat(container, streamUrl)
-        return EmbyResolvedStream(streamUrl, fmt, "direct", headers, msId)
+        return EmbyResolvedStream(streamUrl, fmt, "direct", headers, msId, target.externalSubtitles)
     }
 
     fun resolvePlayInfo(
@@ -523,11 +605,12 @@ class LocalEmbyClient(
             "X-Emby-Token" to activeSession.accessToken,
             "X-Emby-Authorization" to authHeaderValue(),
         )
+        val extSubs = extractExternalSubtitles(base, prefix, activeSession.accessToken, playableItemId, selected)
 
         if (directStreamUrl.isNotBlank()) {
             val abs = toAbsoluteEmbyUrl(base, prefix, directStreamUrl, activeSession.accessToken)
             val fmt = inferContainerFormat(container, abs)
-            return EmbyResolvedStream(abs, fmt, "direct", headers, msId.ifBlank { null })
+            return EmbyResolvedStream(abs, fmt, "direct", headers, msId.ifBlank { null }, extSubs)
         }
 
         if (supportsDirectPlay || supportsDirectStream || transcodingUrl.isBlank()) {
@@ -536,11 +619,11 @@ class LocalEmbyClient(
             val streamUrl = "$base$prefix/Videos/${encodeUrl(playableItemId)}/stream$extSuffix" +
                 "?Static=true$msQuery&api_key=${encodeUrl(activeSession.accessToken)}"
             val fmt = inferContainerFormat(container, streamUrl)
-            return EmbyResolvedStream(streamUrl, fmt, "direct", headers, msId.ifBlank { null })
+            return EmbyResolvedStream(streamUrl, fmt, "direct", headers, msId.ifBlank { null }, extSubs)
         }
 
         val hlsUrl = toAbsoluteEmbyUrl(base, prefix, transcodingUrl, activeSession.accessToken)
-        return EmbyResolvedStream(hlsUrl, "hls", "hls", headers, msId.ifBlank { null })
+        return EmbyResolvedStream(hlsUrl, "hls", "hls", headers, msId.ifBlank { null }, extSubs)
     }
 
     fun reportPlaybackProgress(
@@ -801,11 +884,11 @@ class LocalEmbyClient(
             when {
                 y in 1900..2035 -> y
                 premiereYear != null && premiereYear in 1900..2035 -> premiereYear
-                else -> 2024
+                else -> 0
             }
         }
         val rating = obj.optDouble("CommunityRating", 0.0).let { r ->
-            if (r.isNaN() || r <= 0.0) 8.0 else ((r * 10.0).toInt() / 10.0)
+            if (r.isNaN() || r <= 0.0) 0.0 else ((r * 10.0).toInt() / 10.0)
         }
         val genres = obj.optJSONArray("Genres")?.let { arr ->
             buildList {
@@ -816,13 +899,13 @@ class LocalEmbyClient(
             }.take(4)
         }.orEmpty()
         val locations = obj.optJSONArray("ProductionLocations")
-        val region = locations?.optString(0)?.takeIf { it.isNotBlank() } ?: "Emby"
+        val region = locations?.optString(0)?.takeIf { it.isNotBlank() }.orEmpty()
         val category = categoryOverride?.takeIf { it.isNotBlank() && it != "全部" }
             ?: genres.firstOrNull()
             ?: if (itemType.equals("Series", ignoreCase = true)) "剧集" else "电影"
         val (director, cast) = extractPeople(obj.optJSONArray("People"))
         val synopsis = obj.optString("Overview", "").trim()
-        val durationSec = ticksToSeconds(obj.optLong("RunTimeTicks", 0L)).coerceAtLeast(60)
+        val durationSec = ticksToSeconds(obj.optLong("RunTimeTicks", 0L))
         val epsCount = if (itemType.equals("Series", ignoreCase = true)) {
             obj.optInt("RecursiveItemCount", obj.optInt("ChildCount", 1)).coerceAtLeast(1)
         } else {
@@ -894,6 +977,135 @@ class LocalEmbyClient(
             }
         }
         return directors.joinToString(" / ") to actors.joinToString(" / ")
+    }
+
+    private fun extractPeopleItems(arr: JSONArray?, base: String, prefix: String): List<V1PersonItem> {
+        if (arr == null) return emptyList()
+        val directors = mutableListOf<V1PersonItem>()
+        val actors = mutableListOf<V1PersonItem>()
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val name = p.optString("Name").trim()
+            if (name.isEmpty()) continue
+            val id = p.optString("Id").trim()
+            val role = p.optString("Role").trim()
+            val type = p.optString("Type").trim()
+            val imgTag = p.optString("PrimaryImageTag").trim()
+            val avatarUrl = if (id.isNotBlank() && imgTag.isNotBlank()) {
+                "$base$prefix/Items/${encodeUrl(id)}/Images/Primary?maxWidth=240&quality=88&tag=${encodeUrl(imgTag)}"
+            } else {
+                ""
+            }
+            when (type) {
+                "Director" -> if (directors.size < 3) {
+                    directors += V1PersonItem(id = id, name = name, role = role.ifBlank { "导演" }, type = type, avatarUrl = avatarUrl)
+                }
+                "Actor" -> if (actors.size < 10) {
+                    actors += V1PersonItem(id = id, name = name, role = role, type = type, avatarUrl = avatarUrl)
+                }
+            }
+        }
+        return directors + actors
+    }
+
+    private fun extractMediaSpecs(msObj: JSONObject?, durationSec: Int): List<String> = buildList {
+        if (msObj != null) {
+            val streams = msObj.optJSONArray("MediaStreams")
+            var videoAdded = false
+            var audioAdded = false
+            if (streams != null) {
+                for (i in 0 until streams.length()) {
+                    val st = streams.optJSONObject(i) ?: continue
+                    val type = st.optString("Type")
+                    if (!videoAdded && type.equals("Video", ignoreCase = true)) {
+                        videoAdded = true
+                        val codec = st.optString("Codec").trim().uppercase(Locale.ROOT)
+                        val videoRange = st.optString("VideoRangeType").ifBlank { st.optString("VideoRange") }
+                            .trim().uppercase(Locale.ROOT)
+                        if (codec.isNotBlank()) {
+                            add(
+                                when (codec) {
+                                    "H265" -> "HEVC"
+                                    "H264" -> "AVC"
+                                    else -> codec
+                                },
+                            )
+                        }
+                        when {
+                            "DOVI" in videoRange || "DOLBY" in videoRange -> add("Dolby Vision")
+                            "HDR" in videoRange || "HLG" in videoRange || "PQ" in videoRange -> add("HDR")
+                        }
+                    } else if (!audioAdded && type.equals("Audio", ignoreCase = true)) {
+                        audioAdded = true
+                        val codec = st.optString("Codec").trim().uppercase(Locale.ROOT)
+                        val layout = st.optString("ChannelLayout").trim()
+                        val display = st.optString("DisplayTitle").uppercase(Locale.ROOT)
+                        val audioTag = when {
+                            "ATMOS" in display -> "Atmos"
+                            codec.isNotBlank() && layout.isNotBlank() -> "$codec $layout"
+                            codec.isNotBlank() -> codec
+                            else -> ""
+                        }
+                        if (audioTag.isNotBlank()) add(audioTag)
+                    }
+                }
+            }
+            val sizeBytes = msObj.optLong("Size", 0L)
+            if (sizeBytes > 0L) {
+                val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
+                if (gb >= 1.0) {
+                    add(String.format(Locale.US, "%.1f GB", gb))
+                } else {
+                    val mb = sizeBytes / (1024.0 * 1024.0)
+                    if (mb >= 1.0) add(String.format(Locale.US, "%.0f MB", mb))
+                }
+            }
+        }
+        if (durationSec >= 60) {
+            val mins = durationSec / 60
+            add("${mins} 分钟")
+        }
+    }.distinct()
+
+    private fun extractExternalSubtitles(
+        base: String,
+        prefix: String,
+        token: String,
+        itemId: String,
+        msObj: JSONObject?,
+    ): List<V1ExternalSubtitle> {
+        if (msObj == null || itemId.isBlank()) return emptyList()
+        val msId = msObj.optString("Id").trim()
+        val streams = msObj.optJSONArray("MediaStreams") ?: return emptyList()
+        return buildList {
+            for (i in 0 until streams.length()) {
+                val st = streams.optJSONObject(i) ?: continue
+                if (!st.optString("Type").equals("Subtitle", ignoreCase = true)) continue
+                if (!st.optBoolean("IsExternal", false)) continue
+                val codec = st.optString("Codec").trim().lowercase(Locale.ROOT)
+                val mime = when (codec) {
+                    "srt", "subrip" -> "application/x-subrip"
+                    "ass", "ssa" -> "text/x-ssa"
+                    "vtt", "webvtt" -> "text/vtt"
+                    else -> continue
+                }
+                val deliveryUrl = st.optString("DeliveryUrl").trim()
+                val subIdx = st.optInt("Index", -1)
+                val rawUrl = when {
+                    deliveryUrl.isNotBlank() -> toAbsoluteEmbyUrl(base, prefix, deliveryUrl, token)
+                    msId.isNotBlank() && subIdx >= 0 ->
+                        "$base$prefix/Videos/${encodeUrl(itemId)}/${encodeUrl(msId)}/Subtitles/$subIdx/0/Stream.$codec?api_key=${encodeUrl(token)}"
+                    else -> continue
+                }
+                val lang = st.optString("Language").trim()
+                val title = st.optString("DisplayTitle").ifBlank { st.optString("Title") }.trim()
+                val label = buildString {
+                    append(title.ifBlank { lang.ifBlank { "外挂字幕 ${size + 1}" } })
+                    append(" (外挂)")
+                }
+                add(V1ExternalSubtitle(url = rawUrl, label = label, language = lang, mimeType = mime))
+            }
+        }
     }
 
     private fun extractQualityFromMediaSource(msObj: JSONObject?, fallback: String): String {
@@ -976,7 +1188,7 @@ class LocalEmbyClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val ITEM_FIELDS =
             "PrimaryImageAspectRatio,Overview,ProductionYear,PremiereDate,CommunityRating,OfficialRating," +
-                "Genres,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle"
+                "Genres,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle,UserData"
         private val NON_VIDEO_COLLECTION_TYPES = setOf("music", "books", "photos", "playlists", "livetv")
 
         fun parseEndpointInput(rawScheme: String, rawHost: String, rawPort: String): ParsedEmbyEndpoint {

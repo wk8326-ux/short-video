@@ -801,17 +801,26 @@ private fun HeroBannerCarousel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = String.format(Locale.US, "%.1f 分", item.rating),
-                            color = Color(0xFFFBBF24),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "${item.year} · ${item.category} · ${item.qualityTag}",
-                            color = Color.White.copy(alpha = 0.84f),
-                            fontSize = 11.sp,
-                        )
+                        if (item.rating > 0.1) {
+                            Text(
+                                text = String.format(Locale.US, "%.1f 分", item.rating),
+                                color = Color(0xFFFBBF24),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        val heroMetaParts = listOfNotNull(
+                            item.year.takeIf { it > 0 }?.toString(),
+                            item.category.takeIf { it.isNotBlank() },
+                            item.qualityTag.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        if (heroMetaParts.isNotBlank()) {
+                            Text(
+                                text = heroMetaParts,
+                                color = Color.White.copy(alpha = 0.84f),
+                                fontSize = 11.sp,
+                            )
+                        }
                     }
                     Text(
                         text = item.title,

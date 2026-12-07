@@ -1049,6 +1049,12 @@ class LocalDualTrackEngine(
         var director = ""
         var cast = ""
         var synopsis = ""
+        var people: List<V1PersonItem> = emptyList()
+        var mediaSpecs: List<String> = emptyList()
+        var officialRating = ""
+        var embyResumeEpisode: Int? = null
+        var embyResumePositionSec = 0.0
+        var embyResumeRouteId: String? = null
 
         val pool = Executors.newFixedThreadPool(minOf(4, record.candidates.size.coerceAtLeast(1)))
         try {
@@ -1073,6 +1079,12 @@ class LocalDualTrackEngine(
                                 director = embyDetail.director.ifBlank { candidate.director },
                                 cast = embyDetail.cast.ifBlank { candidate.cast },
                                 synopsis = embyDetail.synopsis.ifBlank { candidate.synopsis },
+                                people = embyDetail.people,
+                                mediaSpecs = embyDetail.mediaSpecs,
+                                officialRating = embyDetail.officialRating,
+                                embyResumeEpisode = embyDetail.resumeEpisode,
+                                embyResumePositionSec = embyDetail.resumePositionSec,
+                                embyResumeRouteId = embyDetail.resumeRouteId,
                                 embyBindings = bindings,
                             )
                         }
@@ -1172,6 +1184,14 @@ class LocalDualTrackEngine(
                     if (synopsis.isBlank() && res.synopsis.isNotBlank()) synopsis = res.synopsis
                     if (director.isBlank() && res.director.isNotBlank()) director = res.director
                     if (cast.isBlank() && res.cast.isNotBlank()) cast = res.cast
+                    if (people.isEmpty() && res.people.isNotEmpty()) people = res.people
+                    if (mediaSpecs.isEmpty() && res.mediaSpecs.isNotEmpty()) mediaSpecs = res.mediaSpecs
+                    if (officialRating.isBlank() && res.officialRating.isNotBlank()) officialRating = res.officialRating
+                    if (embyResumeEpisode == null && res.embyResumeEpisode != null) {
+                        embyResumeEpisode = res.embyResumeEpisode
+                        embyResumePositionSec = res.embyResumePositionSec
+                        embyResumeRouteId = res.embyResumeRouteId
+                    }
                     res.tvBoxDetail?.let { tvDetail ->
                         detailCache["tvbox:${tvDetail.sourceId}:${tvDetail.movie.id}"] =
                             V1MediaDetail(item = record.item, routes = res.routes)
@@ -1202,6 +1222,12 @@ class LocalDualTrackEngine(
             cast = cast,
             synopsis = synopsis.ifBlank { "暂无剧情简介。" },
             routes = sortedRoutes,
+            people = people,
+            mediaSpecs = mediaSpecs,
+            officialRating = officialRating,
+            embyResumeEpisode = embyResumeEpisode,
+            embyResumePositionSec = embyResumePositionSec,
+            embyResumeRouteId = embyResumeRouteId,
         )
         detailCache[itemId] = resolvedDetail
         if (fallbackItem != null && fallbackItem.id != itemId) {
@@ -1285,6 +1311,7 @@ class LocalDualTrackEngine(
                 playbackHeaders = resolved.headers,
                 audioTracks = emptyList(),
                 fallbackChain = fallbackChain,
+                externalSubtitles = resolved.externalSubtitles,
             )
         } else if (selectedRoute.isAlistTrack) {
             val alistSource = store.getAlistSource(selectedRoute.sourceId)
@@ -1829,6 +1856,12 @@ class LocalDualTrackEngine(
         val director: String,
         val cast: String,
         val synopsis: String,
+        val people: List<V1PersonItem> = emptyList(),
+        val mediaSpecs: List<String> = emptyList(),
+        val officialRating: String = "",
+        val embyResumeEpisode: Int? = null,
+        val embyResumePositionSec: Double = 0.0,
+        val embyResumeRouteId: String? = null,
         val tvBoxDetail: TvBoxDetail? = null,
         val routeBindings: Map<String, TvBoxRouteBinding> = emptyMap(),
         val embyBindings: Map<String, EmbyRouteBinding> = emptyMap(),

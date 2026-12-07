@@ -64,6 +64,7 @@ import you.deepfuck.shortvideo.data.MediaEntry
 import you.deepfuck.shortvideo.data.MediaSurface
 import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.data.V1AudioTrack
+import you.deepfuck.shortvideo.data.V1ExternalSubtitle
 import you.deepfuck.shortvideo.data.V1SubtitleTrack
 import you.deepfuck.shortvideo.logging.AppLogStore
 
@@ -774,6 +775,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         format: String? = null,
         bypassDiskCache: Boolean = true,
         enableCloudAcceleration: Boolean = false,
+        externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
     ): Boolean {
         val cleanFormat = if (isHls) {
             "m3u8"
@@ -791,6 +793,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             format = cleanFormat,
             kind = "video",
             requestHeaders = headers,
+            externalSubtitles = externalSubtitles,
         )
         return play(
             entry = entry,
@@ -1244,17 +1247,32 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         else listOf(entry) + distinct
     }
 
-    private fun mediaItem(entry: MediaEntry): MediaItem = MediaItem.Builder()
-        .setMediaId(entry.id.toString())
-        .setUri(playbackUrl(entry))
-        .setMediaMetadata(
-            MediaMetadata.Builder()
-                .setTitle(entry.title)
-                .setArtist(entry.author)
-                .build(),
-        )
-        .setMimeType(mediaMimeType(entry))
-        .build()
+    private fun mediaItem(entry: MediaEntry): MediaItem {
+        val builder = MediaItem.Builder()
+            .setMediaId(entry.id.toString())
+            .setUri(playbackUrl(entry))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(entry.title)
+                    .setArtist(entry.author)
+                    .build(),
+            )
+            .setMimeType(mediaMimeType(entry))
+        if (entry.externalSubtitles.isNotEmpty()) {
+            val configs = entry.externalSubtitles.mapNotNull { sub ->
+                if (sub.url.isBlank()) return@mapNotNull null
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                    .setMimeType(sub.mimeType)
+                    .setLanguage(sub.language.ifBlank { null })
+                    .setLabel(sub.label.ifBlank { null })
+                    .build()
+            }
+            if (configs.isNotEmpty()) {
+                builder.setSubtitleConfigurations(configs)
+            }
+        }
+        return builder.build()
+    }
 
     private fun publish(error: String? = null) {
         playbackError.record(error)

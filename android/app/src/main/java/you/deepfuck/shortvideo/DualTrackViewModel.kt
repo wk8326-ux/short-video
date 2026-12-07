@@ -877,6 +877,7 @@ class DualTrackViewModel internal constructor(
                     format = info.format,
                     bypassDiskCache = true,
                     enableCloudAcceleration = useCloudAcceleration,
+                    externalSubtitles = info.externalSubtitles,
                 )
                 if (!started) {
                     throw IllegalStateException("Media3 初始化播放失败")

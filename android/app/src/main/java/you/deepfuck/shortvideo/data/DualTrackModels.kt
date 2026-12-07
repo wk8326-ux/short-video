@@ -174,6 +174,9 @@ data class V1EpisodeItem(
     val name: String,
     val title: String,
     val duration: Int,
+    val overview: String = "",
+    val thumbUrl: String = "",
+    val resumePositionSec: Double = 0.0,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): V1EpisodeItem = V1EpisodeItem(
@@ -227,12 +230,33 @@ data class V1MediaRoute(
     }
 }
 
+data class V1PersonItem(
+    val id: String,
+    val name: String,
+    val role: String = "",
+    val type: String = "Actor",
+    val avatarUrl: String = "",
+)
+
+data class V1ExternalSubtitle(
+    val url: String,
+    val label: String,
+    val language: String = "",
+    val mimeType: String = "application/x-subrip",
+)
+
 data class V1MediaDetail(
     val item: V1MediaItem,
     val director: String = "",
     val cast: String = "",
     val synopsis: String = "暂无剧情简介。",
     val routes: List<V1MediaRoute> = emptyList(),
+    val people: List<V1PersonItem> = emptyList(),
+    val mediaSpecs: List<String> = emptyList(),
+    val officialRating: String = "",
+    val embyResumeEpisode: Int? = null,
+    val embyResumePositionSec: Double = 0.0,
+    val embyResumeRouteId: String? = null,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): V1MediaDetail = V1MediaDetail(
@@ -270,6 +294,7 @@ data class V1PlayInfo(
     val playbackHeaders: Map<String, String>,
     val audioTracks: List<String>,
     val fallbackChain: List<V1FallbackRouteRef>,
+    val externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
 ) {
     val isHls: Boolean
         get() = format.equals("hls", ignoreCase = true) ||

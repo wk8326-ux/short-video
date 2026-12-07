@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -51,7 +52,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.ContentScale
 import coil.ImageLoader
+import coil.compose.AsyncImage
 import java.util.Locale
 import you.deepfuck.shortvideo.data.V1MediaDetail
 import you.deepfuck.shortvideo.data.V1MediaRoute
@@ -132,8 +135,16 @@ internal fun DetailScreen(
             val pageCount = ((orderedEpisodes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
             val safePage = epPage.coerceIn(0, pageCount - 1)
             val slice = orderedEpisodes.drop(safePage * pageSize).take(pageSize)
-            val targetEpisode = historyRecord?.episode ?: 1
-            val targetStartMs = ((historyRecord?.positionSec ?: 0.0) * 1000.0).toLong()
+            val useEmbyResume = detail.embyResumeEpisode != null &&
+                detail.embyResumePositionSec >= 10.0 &&
+                (historyRecord == null || (historyRecord.episode == detail.embyResumeEpisode && detail.embyResumePositionSec > historyRecord.positionSec + 15.0))
+            val targetEpisode = if (useEmbyResume) detail.embyResumeEpisode!! else (historyRecord?.episode ?: 1)
+            val targetStartMs = if (useEmbyResume) {
+                (detail.embyResumePositionSec * 1000.0).toLong()
+            } else {
+                ((historyRecord?.positionSec ?: 0.0) * 1000.0).toLong()
+            }
+            val hasResumePoint = useEmbyResume || (historyRecord != null && historyRecord.positionSec >= 5.0)
 
             LazyColumn(
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 28.dp),
@@ -195,21 +206,73 @@ internal fun DetailScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = String.format(Locale.US, "%.1f 分", item.rating),
-                                color = Color(0xFFFBBF24),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "${item.year} · ${item.region} · ${item.category} · ${item.qualityTag}",
-                                color = colors.textSecondary,
-                                fontSize = 12.sp,
-                            )
+                        val metaSummary = listOfNotNull(
+                            item.year.takeIf { it > 0 }?.toString(),
+                            item.region.takeIf { it.isNotBlank() && !it.equals("Emby", ignoreCase = true) },
+                            item.category.takeIf { it.isNotBlank() },
+                            item.qualityTag.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        if (item.rating > 0.1 || metaSummary.isNotBlank() || detail.officialRating.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (item.rating > 0.1) {
+                                    Text(
+                                        text = String.format(Locale.US, "%.1f 分", item.rating),
+                                        color = Color(0xFFFBBF24),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                if (detail.officialRating.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .border(0.8.dp, colors.borderSubtle, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = detail.officialRating,
+                                            color = colors.textSecondary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                if (metaSummary.isNotBlank()) {
+                                    Text(
+                                        text = metaSummary,
+                                        color = colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (detail.mediaSpecs.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                detail.mediaSpecs.forEach { spec ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(colors.accentSoft)
+                                            .border(0.5.dp, colors.accentBorder, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = spec,
+                                            color = colors.accent,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
                         }
                         if (item.tags.isNotEmpty()) {
                             FlowRow(
@@ -258,8 +321,8 @@ internal fun DetailScreen(
                             Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = if (historyRecord != null) {
-                                    if (item.episodesCount > 1) "续播 第${historyRecord.episode}集" else "继续播放"
+                                text = if (hasResumePoint) {
+                                    if (item.episodesCount > 1) "续播 第${targetEpisode}集" else "继续播放"
                                 } else {
                                     "立即播放"
                                 },
@@ -383,6 +446,71 @@ internal fun DetailScreen(
                     }
                 }
 
+                // Cast & Director Avatar Strip (Emby People)
+                if (detail.people.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "演职员",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                items(detail.people, key = { "${it.id}:${it.name}:${it.role}" }) { person ->
+                                    Column(
+                                        modifier = Modifier.width(64.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(56.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.bgCard)
+                                                .border(1.dp, colors.borderSubtle, CircleShape),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (person.avatarUrl.isNotBlank()) {
+                                                AsyncImage(
+                                                    model = resolveImageUrl(person.avatarUrl, 240),
+                                                    imageLoader = imageLoader,
+                                                    contentDescription = person.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = person.name.take(1),
+                                                    color = colors.textSecondary,
+                                                    fontSize = 18.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = person.name,
+                                            color = colors.textPrimary,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (person.role.isNotBlank()) {
+                                            Text(
+                                                text = person.role,
+                                                color = colors.textTertiary,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Episodes
                 if (episodes.isNotEmpty()) {
                     item {
@@ -449,36 +577,122 @@ internal fun DetailScreen(
                                 }
                             }
 
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                slice.forEach { ep ->
-                                    val isCurrent = historyRecord?.episode == ep.num
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (isCurrent) colors.accentSoft else colors.bgCard)
-                                            .border(
-                                                1.dp,
-                                                if (isCurrent) colors.accent else colors.borderSubtle,
-                                                RoundedCornerShape(8.dp),
-                                            )
-                                            .clickable {
-                                                val resumeMs = if (isCurrent) targetStartMs else 0L
-                                                onPlay(ep.num, resumeMs)
+                            val hasRichEpisodes = slice.any { it.thumbUrl.isNotBlank() || it.overview.isNotBlank() }
+                            if (hasRichEpisodes) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    slice.forEach { ep ->
+                                        val isCurrent = targetEpisode == ep.num && hasResumePoint
+                                        val epResumeMs = when {
+                                            isCurrent -> targetStartMs
+                                            ep.resumePositionSec >= 10.0 -> (ep.resumePositionSec * 1000.0).toLong()
+                                            else -> 0L
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (isCurrent) colors.accentSoft else colors.bgCard)
+                                                .border(
+                                                    1.dp,
+                                                    if (isCurrent) colors.accent else colors.borderSubtle,
+                                                    RoundedCornerShape(10.dp),
+                                                )
+                                                .clickable { onPlay(ep.num, epResumeMs) }
+                                                .padding(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (ep.thumbUrl.isNotBlank()) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(116.dp)
+                                                        .aspectRatio(16f / 9f)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(colors.bgPanel),
+                                                ) {
+                                                    AsyncImage(
+                                                        model = resolveImageUrl(ep.thumbUrl, 480),
+                                                        imageLoader = imageLoader,
+                                                        contentDescription = ep.title,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                    if (ep.duration >= 60) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.BottomEnd)
+                                                                .padding(4.dp)
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(Color.Black.copy(alpha = 0.68f))
+                                                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "${ep.duration / 60}m",
+                                                                color = Color.White,
+                                                                fontSize = 9.sp,
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                                    ) {
-                                        Text(
-                                            text = ep.name.ifBlank { "${ep.num}" },
-                                            color = if (isCurrent) colors.accent else colors.textPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Text(
+                                                    text = ep.title.ifBlank { ep.name.ifBlank { "第${ep.num}集" } },
+                                                    color = if (isCurrent) colors.accent else colors.textPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (ep.overview.isNotBlank()) {
+                                                    Text(
+                                                        text = ep.overview,
+                                                        color = colors.textSecondary,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 15.sp,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    slice.forEach { ep ->
+                                        val isCurrent = targetEpisode == ep.num && hasResumePoint
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isCurrent) colors.accentSoft else colors.bgCard)
+                                                .border(
+                                                    1.dp,
+                                                    if (isCurrent) colors.accent else colors.borderSubtle,
+                                                    RoundedCornerShape(8.dp),
+                                                )
+                                                .clickable {
+                                                    val resumeMs = if (isCurrent) targetStartMs else 0L
+                                                    onPlay(ep.num, resumeMs)
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                                        ) {
+                                            Text(
+                                                text = ep.name.ifBlank { "${ep.num}" },
+                                                color = if (isCurrent) colors.accent else colors.textPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }

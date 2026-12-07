@@ -228,12 +228,16 @@ internal fun PosterCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = String.format(Locale.US, "%.1f", item.rating),
-                    color = Color(0xFFFBBF24),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                if (item.rating > 0.1) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f", item.rating),
+                        color = Color(0xFFFBBF24),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
                 if (item.episodesCount > 1) {
                     Text(
                         text = "${item.episodesCount}集",
@@ -257,11 +261,13 @@ internal fun PosterCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = "${item.year}",
-                color = colors.textTertiary,
-                fontSize = 11.sp,
-            )
+            if (item.year > 0) {
+                Text(
+                    text = "${item.year}",
+                    color = colors.textTertiary,
+                    fontSize = 11.sp,
+                )
+            }
             item.sourceBadges.take(2).forEach { badge ->
                 SourceBadgePill(badge = badge)
             }

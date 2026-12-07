@@ -77,6 +77,7 @@ data class MediaEntry(
     val format: String? = null,
     val kind: String = "video",
     val requestHeaders: Map<String, String> = emptyMap(),
+    val externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
 ) {
     val isHls: Boolean get() = format.equals("m3u8", ignoreCase = true)
     val isAudio: Boolean get() = kind == "audio" && !isHls
