@@ -220,4 +220,57 @@ class StreamRedirectResolverTest {
         tracker.reset()
         assertEquals(0L, tracker.transferredBytes())
     }
+
+    @Test
+    fun nonRedirectHostBypassesSubsequentProbesUntilForceRefreshAndIgnores5xxErrors() {
+        val hits = AtomicInteger(0)
+        var redirectTarget: String? = null
+        var statusCode = 500
+        embyServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                hits.incrementAndGet()
+                val target = redirectTarget
+                return if (target != null) {
+                    MockResponse().setResponseCode(302).setHeader("Location", target)
+                } else if (statusCode == 206) {
+                    MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-0/100").setBody("a")
+                } else {
+                    MockResponse().setResponseCode(statusCode)
+                }
+            }
+        }
+        val resolver = StreamRedirectResolver(OkHttpClient(), ResolvedPlayUrlCache(ttlMs = 300_000L))
+        val urlErr = embyServer.url("/emby/Videos/1/stream.mp4?Static=true").toString()
+        val url1 = embyServer.url("/emby/Videos/2/stream.mp4?Static=true").toString()
+        val url2 = embyServer.url("/emby/Videos/3/stream.mp4?Static=true").toString()
+
+        // 500 error must NOT mark host as non-redirect
+        val errRes = resolver.resolveWithMeta(urlErr)
+        assertEquals(urlErr, errRes.url)
+        assertFalse(errRes.bypassed)
+        assertEquals(1, hits.get())
+
+        // First real 206 response marks host as non-redirect
+        statusCode = 206
+        val res1 = resolver.resolveWithMeta(url1)
+        assertEquals(url1, res1.url)
+        assertFalse(res1.bypassed)
+        assertEquals(2, hits.get())
+
+        // Different video on same non-redirect host bypasses probe completely (0 extra network calls)
+        val res2 = resolver.resolveWithMeta(url2)
+        assertEquals(url2, res2.url)
+        assertTrue(res2.bypassed)
+        assertTrue(res2.cached)
+        assertEquals(0L, res2.costMs)
+        assertEquals(2, hits.get())
+
+        // When server later switches to 302, forceRefresh clears bypass and follows redirect
+        val cdnTarget = cdnServer.url("/movie.mkv?sign=ok").toString()
+        redirectTarget = cdnTarget
+        val res3 = resolver.resolveWithMeta(url2, forceRefresh = true)
+        assertEquals(cdnTarget, res3.url)
+        assertFalse(res3.bypassed)
+        assertEquals(3, hits.get())
+    }
 }

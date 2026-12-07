@@ -315,14 +315,17 @@ internal class StreamRedirectResolver(
     client: OkHttpClient,
     private val cache: ResolvedPlayUrlCache,
     private val maxRedirects: Int = 5,
+    private val nonRedirectHostTtlMs: Long = NON_REDIRECT_HOST_TTL_MS,
 ) {
     data class ResolveResult(
         val url: String,
         val cached: Boolean,
         val costMs: Long,
+        val bypassed: Boolean = false,
     )
 
     private val inFlightRedirects = ConcurrentHashMap<String, CompletableFuture<String>>()
+    private val nonRedirectHostUntilMs = ConcurrentHashMap<String, Long>()
 
     private val noRedirectClient: OkHttpClient = client.newBuilder()
         .followRedirects(false)
@@ -352,11 +355,20 @@ internal class StreamRedirectResolver(
         if (originUrl.scheme !in setOf("http", "https")) {
             return ResolveResult(originalUrl, cached = true, costMs = 0L)
         }
+        val originHostKey = hostKey(originUrl)
         if (forceRefresh) {
             cache.invalidate(originalUrl)
+            nonRedirectHostUntilMs.remove(originHostKey)
         } else {
             cache.peek(originalUrl)?.let { hit ->
                 return ResolveResult(url = hit, cached = true, costMs = 0L)
+            }
+            val bypassUntil = nonRedirectHostUntilMs[originHostKey]
+            if (bypassUntil != null) {
+                if (System.currentTimeMillis() < bypassUntil) {
+                    return ResolveResult(url = originalUrl, cached = true, costMs = 0L, bypassed = true)
+                }
+                nonRedirectHostUntilMs.remove(originHostKey, bypassUntil)
             }
         }
 
@@ -389,6 +401,7 @@ internal class StreamRedirectResolver(
 
     fun invalidate(originalUrl: String) {
         cache.invalidate(originalUrl)
+        originalUrl.toHttpUrlOrNull()?.let { nonRedirectHostUntilMs.remove(hostKey(it)) }
     }
 
     fun peekCached(originalUrl: String): String? =
@@ -399,6 +412,8 @@ internal class StreamRedirectResolver(
         requestHeaders: Map<String, String>,
     ): String {
         var currentUrl = originUrl
+        var sawRedirect = false
+        val originHostKey = hostKey(originUrl)
         repeat(maxRedirects) {
             val filteredHeaders = filterHeadersForTarget(originUrl, currentUrl, requestHeaders)
             val reqBuilder = Request.Builder()
@@ -421,12 +436,17 @@ internal class StreamRedirectResolver(
                 val code = resp.code
                 val location = resp.header("Location")?.trim().orEmpty()
                 if (code in setOf(301, 302, 303, 307, 308) && location.isNotEmpty()) {
+                    sawRedirect = true
+                    nonRedirectHostUntilMs.remove(originHostKey)
                     val nextUrl = currentUrl.resolve(location) ?: return currentUrl.toString()
                     if (isLikelyFinalMediaUrl(currentUrl, nextUrl)) {
                         return nextUrl.toString()
                     }
                     currentUrl = nextUrl
                 } else {
+                    if (!sawRedirect && code in setOf(200, 206) && nonRedirectHostTtlMs > 0L) {
+                        nonRedirectHostUntilMs[originHostKey] = System.currentTimeMillis() + nonRedirectHostTtlMs
+                    }
                     return currentUrl.toString()
                 }
             }
@@ -435,6 +455,11 @@ internal class StreamRedirectResolver(
     }
 
     companion object {
+        private const val NON_REDIRECT_HOST_TTL_MS = 10L * 60L * 1000L
+
+        private fun hostKey(url: HttpUrl): String =
+            "${url.scheme.lowercase(Locale.ROOT)}://${url.host.lowercase(Locale.ROOT)}:${url.port}"
+
         private val SENSITIVE_CROSS_ORIGIN_HEADERS = setOf(
             "x-emby-token",
             "x-emby-authorization",
@@ -1219,7 +1244,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 val targetHost = result.url.toHttpUrlOrNull()?.host.orEmpty()
                 logs.info(
                     "startup_302",
-                    "media=${currentEntry?.id} cached=${result.cached} costMs=${result.costMs} elapsedMs=$elapsed host=$targetHost",
+                    "media=${currentEntry?.id} cached=${result.cached} costMs=${result.costMs} elapsedMs=$elapsed host=$targetHost bypass=${result.bypassed}",
                 )
             }
             result.url
