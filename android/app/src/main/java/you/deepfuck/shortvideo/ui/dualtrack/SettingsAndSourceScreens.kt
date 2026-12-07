@@ -95,6 +95,8 @@ internal fun SettingsScreen(
     onClearCaches: () -> Unit,
     onOpenRuntimeLogs: () -> Unit,
     onOpenBackup: () -> Unit = {},
+    cloudMultiRangeEnabled: Boolean = false,
+    onToggleCloudMultiRange: (Boolean) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
 
@@ -167,6 +169,41 @@ internal fun SettingsScreen(
                             color = colors.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    HorizontalDivider(color = colors.borderSubtle)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "网盘多线程分片加速",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (cloudMultiRangeEnabled) {
+                                    "当前：6 路并发分片（适合低延迟直链，高延迟或限流网盘建议关闭）"
+                                } else {
+                                    "当前：原生 HTTP/2 单条长连接 + 302 缓存 + 128MB 缓冲（推荐）"
+                                },
+                                color = colors.textSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Switch(
+                            checked = cloudMultiRangeEnabled,
+                            onCheckedChange = onToggleCloudMultiRange,
                         )
                     }
                 }

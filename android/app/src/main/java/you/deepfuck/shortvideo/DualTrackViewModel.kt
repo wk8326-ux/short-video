@@ -122,6 +122,7 @@ data class DualTrackUiState(
     val fallbackNotice: DualTrackFallbackNotice? = null,
     val audioTracks: List<V1AudioTrack> = emptyList(),
     val subtitleTracks: List<V1SubtitleTrack> = emptyList(),
+    val cloudMultiRangeEnabled: Boolean = false,
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val toastMessage: String? = null,
 )
@@ -179,6 +180,7 @@ class DualTrackViewModel internal constructor(
             selectedCatalogSourceId = preferences.dualTrackSelectedSourceId,
             aspectMode = V1AspectMode.fromValue(preferences.dualTrackAspect),
             recentSearches = preferences.dualTrackRecentSearches(),
+            cloudMultiRangeEnabled = preferences.dualTrackCloudMultiRange,
         ),
     )
     val state: StateFlow<DualTrackUiState> = mutableState.asStateFlow()
@@ -303,6 +305,12 @@ class DualTrackViewModel internal constructor(
         val next = if (mutableState.value.theme == V1ThemeMode.DARK) V1ThemeMode.LIGHT else V1ThemeMode.DARK
         preferences.dualTrackTheme = next.apiValue
         mutableState.update { it.copy(theme = next) }
+    }
+
+    fun setCloudMultiRangeEnabled(enabled: Boolean) {
+        preferences.dualTrackCloudMultiRange = enabled
+        mutableState.update { it.copy(cloudMultiRangeEnabled = enabled) }
+        showToast(if (enabled) "已开启网盘多线程分片（下次起播生效）" else "已切回原生 HTTP/2 单长流（下次起播生效）")
     }
 
     fun selectCatalogSource(sourceId: String?) {
@@ -794,6 +802,7 @@ class DualTrackViewModel internal constructor(
                             url = info.mediaUrl,
                             headers = info.playbackHeaders,
                             isHls = info.isHls,
+                            prewarmHotHead = preferences.dualTrackCloudMultiRange,
                         )
                     }
                 }
@@ -868,11 +877,12 @@ class DualTrackViewModel internal constructor(
                 val selectedRoute = detail.routes.firstOrNull { it.routeId == resolvedRouteId }
                 val isCloudTrack = selectedRoute?.let { it.isEmbyTrack || it.isAlistTrack }
                     ?: (resolvedRouteId.startsWith("emby:") || resolvedRouteId.startsWith("alist:"))
-                val useCloudAcceleration = isCloudTrack && !info.isHls
+                val useRedirectCache = isCloudTrack && !info.isHls
+                val useCloudAcceleration = useRedirectCache && preferences.dualTrackCloudMultiRange
                 val resolveCostMs = android.os.SystemClock.elapsedRealtime() - startedMs
                 logs.info(
                     "play_info_resolved",
-                    "item=${detail.item.id} route=$resolvedRouteId costMs=$resolveCostMs prewarmed=${prewarmed != null} cloudAccel=$useCloudAcceleration hls=${info.isHls}",
+                    "item=${detail.item.id} route=$resolvedRouteId costMs=$resolveCostMs prewarmed=${prewarmed != null} redirectCache=$useRedirectCache cloudAccel=$useCloudAcceleration hls=${info.isHls}",
                 )
                 if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
 
@@ -890,6 +900,7 @@ class DualTrackViewModel internal constructor(
                     format = info.format,
                     bypassDiskCache = true,
                     enableCloudAcceleration = useCloudAcceleration,
+                    useRedirectCache = useRedirectCache,
                     externalSubtitles = info.externalSubtitles,
                 )
                 if (!started) {

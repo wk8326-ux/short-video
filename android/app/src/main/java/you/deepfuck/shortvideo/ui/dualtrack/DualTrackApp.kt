@@ -189,6 +189,8 @@ internal fun DualTrackApp(
                                     backupExportJson = viewModel.exportFullBackupJson()
                                     backupDialogOpen = true
                                 },
+                                cloudMultiRangeEnabled = state.cloudMultiRangeEnabled,
+                                onToggleCloudMultiRange = viewModel::setCloudMultiRangeEnabled,
                             )
                         }
                     }

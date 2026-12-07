@@ -420,6 +420,10 @@ class PlaybackPreferences(context: Context) {
         preferences.edit().remove(KEY_DUAL_TRACK_SEARCH_HISTORY).apply()
     }
 
+    var dualTrackCloudMultiRange: Boolean
+        get() = preferences.getBoolean(KEY_DUAL_TRACK_CLOUD_MULTI_RANGE, false)
+        set(value) = preferences.edit().putBoolean(KEY_DUAL_TRACK_CLOUD_MULTI_RANGE, value).apply()
+
     private fun feedKey(surface: MediaSurface, mode: FeedMode) =
         "feed_${surface.name}_${mode.name}"
 
@@ -469,6 +473,7 @@ class PlaybackPreferences(context: Context) {
         const val KEY_DUAL_TRACK_ROUTE = "dual_track_route"
         const val KEY_DUAL_TRACK_SEARCH_HISTORY = "dual_track_search_history"
         const val KEY_DUAL_TRACK_SELECTED_SOURCE_ID = "dual_track_selected_source_id"
+        const val KEY_DUAL_TRACK_CLOUD_MULTI_RANGE = "dual_track_cloud_multi_range"
         const val FEED_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1_000
         const val FEED_CACHE_ITEM_LIMIT = 180
         const val SEARCH_HISTORY_LIMIT = 10
