@@ -67,6 +67,8 @@ internal fun DualTrackApp(
 
     var pendingClearHistory by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteSource by remember { mutableStateOf<V1MediaSource?>(null) }
+    var runtimeLogsDialogOpen by remember { mutableStateOf(false) }
+    var runtimeLogsText by remember { mutableStateOf("") }
 
     DualTrackTheme(mode = state.theme) {
         val colors = LocalDualTrackColors.current
@@ -177,6 +179,10 @@ internal fun DualTrackApp(
                                 onRestoreBundledSources = viewModel::restoreBundledSources,
                                 onCheckUpdate = viewModel::checkForAppUpdate,
                                 onClearCaches = viewModel::clearLocalCaches,
+                                onOpenRuntimeLogs = {
+                                    runtimeLogsText = viewModel.readRuntimeLogs()
+                                    runtimeLogsDialogOpen = true
+                                },
                             )
                         }
                     }
@@ -391,6 +397,18 @@ internal fun DualTrackApp(
                         onDismiss = { pendingDeleteSource = null },
                     )
                 }
+
+                RuntimeLogsDialog(
+                    open = runtimeLogsDialogOpen,
+                    rawLogText = runtimeLogsText,
+                    onRefresh = { runtimeLogsText = viewModel.readRuntimeLogs() },
+                    onClear = {
+                        viewModel.clearRuntimeLogs()
+                        runtimeLogsText = ""
+                    },
+                    onToast = viewModel::showToast,
+                    onDismiss = { runtimeLogsDialogOpen = false },
+                )
 
                 // Native In-App Update Dialog (wrapped in ShortVideoTheme for consistent legacy dialog tokens)
                 ShortVideoTheme(skin = if (state.theme.apiValue == "light") "graphite-cyan" else "obsidian-coral") {

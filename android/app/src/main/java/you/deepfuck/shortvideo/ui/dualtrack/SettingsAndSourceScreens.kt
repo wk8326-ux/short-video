@@ -24,9 +24,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -62,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -89,6 +92,7 @@ internal fun SettingsScreen(
     onRestoreBundledSources: () -> Unit,
     onCheckUpdate: () -> Unit,
     onClearCaches: () -> Unit,
+    onOpenRuntimeLogs: () -> Unit,
 ) {
     val colors = LocalDualTrackColors.current
 
@@ -262,6 +266,13 @@ internal fun SettingsScreen(
                         title = "清除本地缓存",
                         subtitle = "清理本地片源索引、Media3 视频分段与封面缓存",
                         onClick = onClearCaches,
+                    )
+                    HorizontalDivider(color = colors.borderSubtle)
+                    SettingsActionRow(
+                        icon = Icons.Outlined.BugReport,
+                        title = "播放诊断日志",
+                        subtitle = "查看起播分段耗时、网速与异常日志，支持一键复制",
+                        onClick = onOpenRuntimeLogs,
                     )
                 }
             }
@@ -881,6 +892,160 @@ internal fun SourceEditorDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消", color = colors.textSecondary)
+            }
+        },
+    )
+}
+
+private val PLAYBACK_LOG_EVENTS = listOf(
+    "play_info_resolved",
+    "startup_302",
+    "startup_head_open",
+    "startup_tail_seek",
+    "player_first_frame",
+    "player_prepare",
+    "player_pwr_changed",
+    "player_suppressed",
+    "player_autoplay_recover",
+    "player_error",
+    "stream_redirect_retry",
+)
+
+@Composable
+internal fun RuntimeLogsDialog(
+    open: Boolean,
+    rawLogText: String,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!open) return
+    val colors = LocalDualTrackColors.current
+    val context = LocalContext.current
+    var onlyPlaybackMetrics by remember { mutableStateOf(true) }
+
+    val displayText = remember(rawLogText, onlyPlaybackMetrics) {
+        val lines = rawLogText.lineSequence()
+            .map { it.trimEnd() }
+            .filter { it.isNotBlank() }
+            .toList()
+        val filtered = if (onlyPlaybackMetrics) {
+            lines.filter { line -> PLAYBACK_LOG_EVENTS.any { event -> line.contains(event) } }
+        } else {
+            lines
+        }
+        filtered.asReversed().joinToString("\n")
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        titleContentColor = colors.textPrimary,
+        textContentColor = colors.textPrimary,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("播放诊断日志", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onRefresh) {
+                    Text("刷新", color = colors.accent, fontSize = 12.sp)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        true to "仅看播放耗时",
+                        false to "全部日志",
+                    ).forEach { (metricsOnly, label) ->
+                        val selected = onlyPlaybackMetrics == metricsOnly
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) colors.accentSoft else colors.bgCard)
+                                .border(1.dp, if (selected) colors.accent else colors.borderSubtle, RoundedCornerShape(8.dp))
+                                .clickable { onlyPlaybackMetrics = metricsOnly }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) colors.accent else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(320.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.bgCard)
+                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = displayText.ifBlank {
+                                if (onlyPlaybackMetrics) "暂无播放耗时记录，播放一部视频后再来查看" else "暂无运行日志"
+                            },
+                            color = if (displayText.isBlank()) colors.textTertiary else colors.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        onClear()
+                        onDismiss()
+                    },
+                ) {
+                    Text("清空", color = colors.danger)
+                }
+                Button(
+                    onClick = {
+                        val content = displayText.ifBlank { rawLogText }
+                        if (content.isBlank()) {
+                            onToast("当前没有可复制的日志")
+                        } else {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("播放诊断日志", content))
+                            onToast("已复制日志到剪贴板")
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                ) {
+                    Text("复制")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = colors.textSecondary)
             }
         },
     )

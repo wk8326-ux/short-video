@@ -30,6 +30,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -48,11 +50,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.MediaEntry
@@ -149,10 +154,33 @@ internal fun playbackQueueMatches(existing: List<MediaEntry>, requested: List<Me
         previous.id == next.id && previous.playUrl == next.playUrl && previous.requestHeaders == next.requestHeaders && mediaMimeType(previous) == mediaMimeType(next)
     }
 
+internal class Ipv4PreferredDns(
+    private val delegate: Dns = Dns.SYSTEM,
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val addresses = delegate.lookup(hostname)
+        if (addresses.size <= 1) return addresses
+        return orderIpv4First(addresses)
+    }
+
+    companion object {
+        internal fun orderIpv4First(addresses: List<InetAddress>): List<InetAddress> {
+            val ipv4 = ArrayList<InetAddress>(addresses.size)
+            val others = ArrayList<InetAddress>(addresses.size)
+            for (addr in addresses) {
+                if (addr is Inet4Address) ipv4.add(addr) else others.add(addr)
+            }
+            if (ipv4.isEmpty() || others.isEmpty()) return addresses
+            return ipv4 + others
+        }
+    }
+}
+
 internal fun playbackHttpClient(
     sessionCookie: () -> String?,
     backendUrl: HttpUrl = MediaApi.BASE_URL.toHttpUrl(),
 ): OkHttpClient = OkHttpClient.Builder()
+    .dns(Ipv4PreferredDns())
     .dispatcher(
         Dispatcher().apply {
             maxRequests = 32
@@ -335,6 +363,9 @@ internal class StreamRedirectResolver(
         cache.invalidate(originalUrl)
     }
 
+    fun peekCached(originalUrl: String): String? =
+        if (isHlsUrl(originalUrl)) originalUrl else cache.peek(originalUrl)
+
     private fun followRedirectsOnce(
         originUrl: HttpUrl,
         requestHeaders: Map<String, String>,
@@ -416,6 +447,8 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private var currentEntry: MediaEntry? = null
     private var currentUseDiskCache: Boolean = true
     private var currentCloudAcceleration: Boolean = false
+    @Volatile
+    private var pendingAutoPlay: Boolean = false
     private var hasRenderedFirstReady: Boolean = false
     private var prepareStartedAtMs: Long = 0L
     private val startupMetricLock = Any()
@@ -441,8 +474,19 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
 
     private val playbackPreferences = PlaybackPreferences(context.applicationContext)
     private val httpClient = playbackHttpClient({ playbackPreferences.sessionCookie })
+    private val sharedParallelPool = ConnectionPool(24, 3, TimeUnit.MINUTES)
+    private val cloudParallelHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectionPool(sharedParallelPool)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 80
+                maxRequestsPerHost = 32
+            },
+        )
+        .build()
     private val bandwidthTracker = RealtimeBandwidthTracker()
-    private val multiRangeChunkCache = MultiRangeChunkCache(maxChunks = 32)
+    private val multiRangeChunkCache = MultiRangeChunkCache(maxChunks = 48)
     private val multiRangeThreadId = AtomicInteger(1)
     private val multiRangeExecutor: ExecutorService = Executors.newFixedThreadPool(
         MULTI_RANGE_POOL_THREADS,
@@ -453,14 +497,14 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         },
     )
     private val multiRangeDataSourceFactory = MultiRangeDataSource.Factory(
-        baseClient = httpClient,
+        baseClient = cloudParallelHttpClient,
         userAgent = STREAM_USER_AGENT,
         transferListener = bandwidthTracker,
         chunkCache = multiRangeChunkCache,
         executor = multiRangeExecutor,
         onOpenMetric = ::recordMultiRangeOpenMetric,
     )
-    private val streamRedirectResolver = StreamRedirectResolver(httpClient, streamRedirectCache)
+    private val streamRedirectResolver = StreamRedirectResolver(cloudParallelHttpClient, streamRedirectCache)
     private val upstreamFactory = ResolvingDataSource.Factory(
         OkHttpDataSource.Factory(httpClient)
             .setUserAgent(STREAM_USER_AGENT)
@@ -495,7 +539,13 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         .build()
         .apply {
             setSeekParameters(SeekParameters.CLOSEST_SYNC)
-            setAudioAttributes(AudioAttributes.DEFAULT, true)
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                true,
+            )
             setHandleAudioBecomingNoisy(true)
         }
 
@@ -508,6 +558,12 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) {
                         playbackError.clear()
+                        val shouldEnsurePlay = pendingAutoPlay
+                        pendingAutoPlay = false
+                        if (shouldEnsurePlay && !player.playWhenReady && player.playerError == null) {
+                            logs.info("player_autoplay_recover", "media=${currentEntry?.id}")
+                            player.play()
+                        }
                         if (!hasRenderedFirstReady && currentEntry != null) {
                             hasRenderedFirstReady = true
                             val firstFrameMs = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
@@ -526,7 +582,17 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 override fun onTracksChanged(tracks: Tracks) = publish()
                 override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
 
-                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = publish()
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    logs.info("player_pwr_changed", "media=${currentEntry?.id} pwr=$playWhenReady reason=$reason")
+                    publish()
+                }
+
+                override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                    if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                        logs.info("player_suppressed", "media=${currentEntry?.id} reason=$playbackSuppressionReason")
+                    }
+                    publish()
+                }
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     val entry = mediaItem
@@ -587,6 +653,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                     onMediaTransition?.invoke(entry)
                 }
                 if (player.playerError != null) player.prepare()
+                pendingAutoPlay = autoPlay
                 if (autoPlay) player.play() else player.pause()
                 publish()
             }.onFailure {
@@ -610,7 +677,17 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 startupTailSeekPos = -1L
             }
             bandwidthTracker.reset()
-            multiRangeChunkCache.clear()
+            if (!useDiskCache && enableCloudAcceleration) {
+                val cachedResolved = streamRedirectResolver.peekCached(entry.playUrl)
+                if (!cachedResolved.isNullOrBlank()) {
+                    multiRangeChunkCache.ensureUrl(cachedResolved)
+                } else {
+                    multiRangeChunkCache.clear()
+                }
+            } else {
+                multiRangeChunkCache.clear()
+            }
+            pendingAutoPlay = autoPlay
             currentUseDiskCache = useDiskCache
             currentCloudAcceleration = enableCloudAcceleration
             currentEntry = entry
@@ -668,8 +745,9 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 startIndex,
                 resumePositionMs.coerceAtLeast(0L),
             )
-            player.prepare()
             player.playWhenReady = autoPlay
+            player.prepare()
+            if (autoPlay) player.play()
             publish()
             logs.info(
                 "player_prepare",
@@ -728,7 +806,15 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         isHls: Boolean = false,
     ) {
         if (url.isBlank() || isHls) return
-        streamRedirectResolver.resolve(url, headers, forceRefresh = false)
+        val originHttp = url.toHttpUrlOrNull() ?: return
+        val resolved = streamRedirectResolver.resolve(url, headers, forceRefresh = false)
+        val targetHttp = resolved.toHttpUrlOrNull() ?: originHttp
+        val filteredHeaders = StreamRedirectResolver.filterHeadersForTarget(
+            originalUrl = originHttp,
+            targetUrl = targetHttp,
+            headers = headers,
+        )
+        multiRangeDataSourceFactory.prewarmHotHead(resolved, filteredHeaders)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -785,9 +871,16 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         runCatching {
             if (player.playerError != null) {
                 playbackError.clear()
+                pendingAutoPlay = true
                 player.prepare()
                 player.play()
-            } else if (player.playWhenReady) player.pause() else player.play()
+            } else if (player.playWhenReady) {
+                pendingAutoPlay = false
+                player.pause()
+            } else {
+                pendingAutoPlay = true
+                player.play()
+            }
         }.onFailure { logs.error("player_toggle_failed", "media=${currentEntry?.id}", it) }
     }
 
@@ -823,6 +916,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     }
 
     fun pause() {
+        pendingAutoPlay = false
         player.pause()
         publish()
     }
@@ -852,6 +946,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     }
 
     fun stop() {
+        pendingAutoPlay = false
         playbackError.clear()
         currentEntry = null
         queueEntries.clear()
@@ -1159,7 +1254,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         const val RESOLVED_URL_TTL_MS = 300_000L
         const val STARTUP_BUFFER_MS = 600
         const val REBUFFER_PLAYBACK_MS = 1_500
-        const val MULTI_RANGE_POOL_THREADS = 16
+        const val MULTI_RANGE_POOL_THREADS = 20
         const val MAX_FULL_SHORT_BYTES = 96L * 1024 * 1024
         const val SHORT_PREFIX_BYTES = 24L * 1024 * 1024
         const val LONG_PREFIX_BYTES = 12L * 1024 * 1024

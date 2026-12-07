@@ -28,6 +28,8 @@ internal class ResolvedPlayUrlCache(
         synchronized(entries) { entries.remove(key) }
     }
 
+    fun peek(key: String): String? = cached(key)
+
     private fun cached(key: String): String? = synchronized(entries) {
         val entry = entries[key] ?: return@synchronized null
         if (entry.expiresAtMs <= clock()) {

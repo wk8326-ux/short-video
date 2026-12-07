@@ -1567,6 +1567,13 @@ class DualTrackViewModel internal constructor(
         else -> (error as? IOException)?.message ?: error.message ?: "无法检查或下载应用更新"
     }
 
+    fun readRuntimeLogs(): String = logs.readText()
+
+    fun clearRuntimeLogs() {
+        logs.clear()
+        showToast("已清空运行日志")
+    }
+
     fun showToast(message: String) {
         if (message.isBlank()) return
         toastJob?.cancel()

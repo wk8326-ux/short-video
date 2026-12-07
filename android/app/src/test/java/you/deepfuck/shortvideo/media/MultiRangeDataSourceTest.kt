@@ -32,6 +32,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.net.Inet4Address
+import java.net.InetAddress
+import okhttp3.Dns
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -118,7 +121,7 @@ class MultiRangeDataSourceTest {
         ds.close()
 
         assertArrayEquals(payload, out.toByteArray())
-        assertTrue("Expected concurrent Range hits >= 6, got ${hits.get()}", hits.get() >= 6)
+        assertTrue("Expected Range hits >= 5 (4 hot + coalesced tail), got ${hits.get()}", hits.get() >= 5)
         assertTrue(trackedBytes.get() >= payload.size.toLong())
 
         // Re-opening and reading prefix chunks hits in-memory chunkCache with zero extra network calls
@@ -476,5 +479,193 @@ class MultiRangeDataSourceTest {
         assertArrayEquals(payload, out.toByteArray())
         assertEquals(payload.size.toLong(), trackedBytes.get())
         assertTrue(chunkCache.isFallback(url))
+    }
+
+    @Test
+    fun steadyStateCoalescesFourChunksPerRequestAndFeedsProgressively() {
+        val bigPayload = ByteArray(192 * 1024) { idx -> ((idx * 13 + 5) and 0xFF).toByte() }
+        val seenRanges = Collections.synchronizedList(mutableListOf<String>())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                seenRanges.add(rangeHeader)
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val reqEnd = match?.groupValues?.get(2)?.toIntOrNull() ?: (bigPayload.size - 1)
+                val end = minOf(reqEnd, bigPayload.size - 1)
+                val slice = bigPayload.copyOfRange(start, end + 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${bigPayload.size}")
+                    .setBody(Buffer().write(slice))
+            }
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 48)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 8,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val url = server.url("/big-coalesce.mkv").toString()
+        val ds = factory.createDataSource()
+        val openLen = ds.open(DataSpec(Uri.parse(url)))
+        assertEquals(bigPayload.size.toLong(), openLen)
+
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (true) {
+            val n = ds.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        ds.close()
+
+        assertArrayEquals(bigPayload, out.toByteArray())
+        // Expect 4 single hot-head requests + 2 coalesced 4-slot steady requests (64 KiB each): total <= 7
+        assertTrue(
+            "Expected coalesced request bytes=65536-131071 in $seenRanges",
+            seenRanges.contains("bytes=65536-131071"),
+        )
+        assertTrue(
+            "Expected coalesced request bytes=131072-196607 in $seenRanges",
+            seenRanges.contains("bytes=131072-196607"),
+        )
+    }
+
+    @Test
+    fun coalescedChunkFailureBroadcastsToAllRemainingSlotsInGroup() {
+        val bigPayload = ByteArray(160 * 1024) { idx -> (idx and 0xFF).toByte() }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                if (start >= 65_536) {
+                    return MockResponse().setResponseCode(403)
+                }
+                val reqEnd = match?.groupValues?.get(2)?.toIntOrNull() ?: (bigPayload.size - 1)
+                val end = minOf(reqEnd, bigPayload.size - 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${bigPayload.size}")
+                    .setBody(Buffer().write(bigPayload.copyOfRange(start, end + 1)))
+            }
+        }
+
+        val chunkCache = MultiRangeChunkCache(maxChunks = 48)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 8,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val url = server.url("/coalesce-fail.mkv").toString()
+        val ds = factory.createDataSource()
+        ds.open(DataSpec(Uri.parse(url)))
+        var caughtCode: Int? = null
+        val buf = ByteArray(8192)
+        try {
+            while (true) {
+                val n = ds.read(buf, 0, buf.size)
+                if (n == C.RESULT_END_OF_INPUT) break
+            }
+        } catch (err: HttpDataSource.InvalidResponseCodeException) {
+            caughtCode = err.responseCode
+        } finally {
+            ds.close()
+        }
+        assertEquals(403, caughtCode)
+    }
+
+    @Test
+    fun prewarmHotHeadPopulatesCacheAndFirstOpenHitsZeroNetwork() {
+        val hits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                hits.incrementAndGet()
+                val rangeHeader = request.getHeader("Range").orEmpty()
+                val match = Regex("bytes=(\\d+)-(\\d*)").find(rangeHeader)
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val reqEnd = match?.groupValues?.get(2)?.toIntOrNull() ?: (payload.size - 1)
+                val end = minOf(reqEnd, payload.size - 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+
+        val metrics = Collections.synchronizedList(mutableListOf<MultiRangeOpenMetric>())
+        val chunkCache = MultiRangeChunkCache(maxChunks = 48)
+        val factory = MultiRangeDataSource.Factory(
+            baseClient = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build(),
+            userAgent = STREAM_USER_AGENT,
+            chunkCache = chunkCache,
+            executor = executor,
+            onOpenMetric = { metrics.add(it) },
+            chunkSizeBytes = 16 * 1024,
+            concurrency = 8,
+            minParallelFileBytes = 32L * 1024L,
+        )
+
+        val url = server.url("/prewarm-head.mkv").toString()
+        factory.prewarmHotHead(url)
+
+        // Wait briefly for chunks 0..3 background tasks to complete
+        val deadline = System.currentTimeMillis() + 2000L
+        while (System.currentTimeMillis() < deadline &&
+            (0L..3L).any { chunkCache.get(url, it) == null }
+        ) {
+            Thread.sleep(15L)
+        }
+        assertEquals(4, hits.get())
+
+        // Opening and reading hot head (0..64 KiB) hits cache with ZERO additional network calls
+        val hitsAfterPrewarm = hits.get()
+        val ds = factory.createDataSource()
+        val headLen = 64L * 1024L
+        val openLen = ds.open(DataSpec.Builder().setUri(url).setPosition(0L).setLength(headLen).build())
+        assertEquals(headLen, openLen)
+        val got = ByteArray(headLen.toInt())
+        var offset = 0
+        while (offset < got.size) {
+            val n = ds.read(got, offset, got.size - offset)
+            if (n == C.RESULT_END_OF_INPUT) break
+            offset += n
+        }
+        ds.close()
+
+        assertEquals(got.size, offset)
+        assertArrayEquals(payload.copyOfRange(0, got.size), got)
+        assertEquals(hitsAfterPrewarm, hits.get())
+        assertTrue(metrics.last().hitMode in setOf("cache", "inflight"))
+    }
+
+    @Test
+    fun ipv4PreferredDnsOrdersIpv4BeforeIpv6() {
+        val ipv6a = InetAddress.getByName("2001:db8::1")
+        val ipv4a = InetAddress.getByName("104.21.1.2")
+        val ipv6b = InetAddress.getByName("2001:db8::2")
+        val ipv4b = InetAddress.getByName("172.67.1.3")
+        val dns = Ipv4PreferredDns(
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(ipv6a, ipv4a, ipv6b, ipv4b)
+            },
+        )
+        val ordered = dns.lookup("cdn.example.com")
+        assertEquals(4, ordered.size)
+        assertTrue(ordered[0] is Inet4Address)
+        assertTrue(ordered[1] is Inet4Address)
+        assertEquals(listOf(ipv4a, ipv4b, ipv6a, ipv6b), ordered)
     }
 }
