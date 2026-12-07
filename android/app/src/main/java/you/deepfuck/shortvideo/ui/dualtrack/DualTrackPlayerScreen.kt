@@ -228,6 +228,27 @@ internal fun DualTrackPlayerScreen(
             onRelease = { it.player = null },
         )
 
+        val showLoadingOverlay = playerState in setOf(
+            V1PlayerMachineState.PREPARING,
+            V1PlayerMachineState.BUFFERING,
+            V1PlayerMachineState.SOURCE_SWITCHING,
+        )
+        val loadingPillLabel = if (showLoadingOverlay) {
+            val speedText = formatTransferSpeed(snapshot.downloadBytesPerSec)
+            val readyPct = snapshot.bufferReadyPercent
+            when {
+                playerState == V1PlayerMachineState.SOURCE_SWITCHING || statusText.contains("切换") ->
+                    if (speedText.isNotEmpty()) "切源中 · $speedText" else "切源中"
+                readyPct >= 0 -> {
+                    val pct = readyPct.coerceIn(0, 99)
+                    if (speedText.isNotEmpty()) "缓冲 $pct% · $speedText" else "缓冲 $pct%"
+                }
+                else -> if (speedText.isNotEmpty()) "解析中 · $speedText" else "解析中"
+            }
+        } else {
+            ""
+        }
+
         if (!pipMode) {
             // Gesture Layer: single tap OSD, double tap seek/play, long press 2.0x, drag brightness/volume/seek
             Box(
@@ -249,11 +270,11 @@ internal fun DualTrackPlayerScreen(
                                 when {
                                     relX < 0.33f -> {
                                         onSeekBy(-10_000L)
-                                        centerHud = "后退 10 秒" to null
+                                        bumpOsd()
                                     }
                                     relX > 0.67f -> {
                                         onSeekBy(10_000L)
-                                        centerHud = "快进 10 秒" to null
+                                        bumpOsd()
                                     }
                                     else -> {
                                         onTogglePlayback()
@@ -344,9 +365,7 @@ internal fun DualTrackPlayerScreen(
                                         val deltaMs = ((totalDx / stageSize.width.toFloat()) * 120_000f).toLong()
                                         val target = (startPosMs + deltaMs).coerceIn(0L, totalDurationMs)
                                         scrubTargetMs = target
-                                        val sign = if (deltaMs >= 0) "+" else "-"
-                                        centerHud = formatDurationShort((target / 1000L).toInt()) to
-                                            "$sign${abs(deltaMs / 1000L)}s"
+                                        bumpOsd()
                                     }
                                     null -> Unit
                                 }
@@ -375,8 +394,8 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Center gesture HUD
-            centerHud?.let { (main, delta) ->
+            // Center gesture HUD (brightness / volume only, never overlapping loading pill)
+            if (!showLoadingOverlay) centerHud?.let { (main, delta) ->
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -402,23 +421,7 @@ internal fun DualTrackPlayerScreen(
             }
 
             // Compact single-line status pill during Preparing / Buffering / Source switching
-            val showLoadingOverlay = playerState in setOf(
-                V1PlayerMachineState.PREPARING,
-                V1PlayerMachineState.BUFFERING,
-                V1PlayerMachineState.SOURCE_SWITCHING,
-            )
             if (showLoadingOverlay) {
-                val speedText = formatTransferSpeed(snapshot.downloadBytesPerSec)
-                val readyPct = snapshot.bufferReadyPercent
-                val pillLabel = when {
-                    playerState == V1PlayerMachineState.SOURCE_SWITCHING || statusText.contains("切换") ->
-                        if (speedText.isNotEmpty()) "切源中 · $speedText" else "切源中"
-                    readyPct >= 0 -> {
-                        val pct = readyPct.coerceIn(0, 99)
-                        if (speedText.isNotEmpty()) "缓冲 $pct% · $speedText" else "缓冲 $pct%"
-                    }
-                    else -> if (speedText.isNotEmpty()) "解析中 · $speedText" else "解析中"
-                }
                 Row(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -434,7 +437,7 @@ internal fun DualTrackPlayerScreen(
                         strokeWidth = 1.8.dp,
                     )
                     Text(
-                        text = pillLabel,
+                        text = loadingPillLabel,
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -651,8 +654,8 @@ internal fun DualTrackPlayerScreen(
                                 ),
                             )
                             .navigationBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -802,6 +805,33 @@ internal fun DualTrackPlayerScreen(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+            }
+        } else if (showLoadingOverlay) {
+            // PiP mode: show compact buffering/resolving pill at BottomCenter,
+            // staying clear of system PiP center play/pause and top-corner buttons.
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    color = Color.White,
+                    strokeWidth = 1.5.dp,
+                )
+                Text(
+                    text = loadingPillLabel,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1157,7 +1187,7 @@ private fun CompactSeekBar(
 
     Box(
         modifier = modifier
-            .height(24.dp)
+            .height(40.dp)
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     if (size.width > 0) {

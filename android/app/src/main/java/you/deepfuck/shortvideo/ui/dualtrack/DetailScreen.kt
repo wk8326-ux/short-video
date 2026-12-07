@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +60,8 @@ import androidx.compose.ui.layout.ContentScale
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import java.util.Locale
+import kotlinx.coroutines.delay
+import you.deepfuck.shortvideo.V1PrewarmStage
 import you.deepfuck.shortvideo.data.V1MediaDetail
 import you.deepfuck.shortvideo.data.V1MediaRoute
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
@@ -76,6 +82,7 @@ internal fun DetailScreen(
     onToggleFavorite: () -> Unit,
     onOpenRoutes: () -> Unit,
     onRetry: () -> Unit,
+    prewarmStage: V1PrewarmStage = V1PrewarmStage.IDLE,
 ) {
     val colors = LocalDualTrackColors.current
     var reverseOrder by remember(detail?.item?.id) { mutableStateOf(false) }
@@ -306,29 +313,19 @@ internal fun DetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Button(
-                            onClick = { onPlay(targetEpisode, targetStartMs) },
+                        ProgressivePlayButton(
+                            label = if (hasResumePoint) {
+                                if (item.episodesCount > 1) "续播 第${targetEpisode}集" else "继续播放"
+                            } else {
+                                "立即播放"
+                            },
                             enabled = activeRoute != null,
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.textOnAccent,
-                            ),
+                            prewarmStage = prewarmStage,
+                            onClick = { onPlay(targetEpisode, targetStartMs) },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp),
-                        ) {
-                            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (hasResumePoint) {
-                                    if (item.episodesCount > 1) "续播 第${targetEpisode}集" else "继续播放"
-                                } else {
-                                    "立即播放"
-                                },
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        )
 
                         Box(
                             modifier = Modifier
@@ -700,6 +697,86 @@ internal fun DetailScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ProgressivePlayButton(
+    label: String,
+    enabled: Boolean,
+    prewarmStage: V1PrewarmStage,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalDualTrackColors.current
+    var targetProgress by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(prewarmStage) {
+        when (prewarmStage) {
+            V1PrewarmStage.IDLE, V1PrewarmStage.FAILED -> targetProgress = 1f
+            V1PrewarmStage.RESOLVING_INFO -> {
+                targetProgress = 0.12f
+                delay(180L)
+                targetProgress = 0.28f
+            }
+            V1PrewarmStage.RESOLVING_302 -> {
+                if (targetProgress < 0.28f || targetProgress >= 0.99f) {
+                    targetProgress = 0.28f
+                }
+                while (targetProgress < 0.88f) {
+                    delay(120L)
+                    targetProgress = (targetProgress + (0.90f - targetProgress) * 0.065f)
+                        .coerceAtMost(0.88f)
+                }
+            }
+            V1PrewarmStage.READY -> targetProgress = 1f
+        }
+    }
+
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetProgress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = if (prewarmStage == V1PrewarmStage.READY) 260 else 220),
+        label = "detail_play_prewarm_progress",
+    )
+
+    val baseBg = if (colors.isDark) Color(0xFF474E5D) else Color(0xFF94A3B8)
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (enabled) baseBg else baseBg.copy(alpha = 0.5f))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (enabled && animatedProgress > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .fillMaxWidth(animatedProgress)
+                    .background(colors.accent),
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 14.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.PlayArrow,
+                contentDescription = null,
+                tint = colors.textOnAccent,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label,
+                color = colors.textOnAccent,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
     }
 }

@@ -293,6 +293,7 @@ internal fun DualTrackApp(
                                 viewModel.openDrawer(you.deepfuck.shortvideo.data.V1DrawerMode.ROUTES)
                             },
                             onRetry = viewModel::retryDetail,
+                            prewarmStage = state.prewarmStage,
                         )
                     }
                 }

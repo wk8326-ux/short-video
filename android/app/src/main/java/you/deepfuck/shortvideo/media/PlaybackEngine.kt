@@ -421,7 +421,11 @@ internal class StreamRedirectResolver(
                 val code = resp.code
                 val location = resp.header("Location")?.trim().orEmpty()
                 if (code in setOf(301, 302, 303, 307, 308) && location.isNotEmpty()) {
-                    currentUrl = currentUrl.resolve(location) ?: return currentUrl.toString()
+                    val nextUrl = currentUrl.resolve(location) ?: return currentUrl.toString()
+                    if (isLikelyFinalMediaUrl(currentUrl, nextUrl)) {
+                        return nextUrl.toString()
+                    }
+                    currentUrl = nextUrl
                 } else {
                     return currentUrl.toString()
                 }
@@ -452,6 +456,32 @@ internal class StreamRedirectResolver(
             return headers.filterKeys { key ->
                 key.lowercase(Locale.ROOT) !in SENSITIVE_CROSS_ORIGIN_HEADERS
             }
+        }
+
+        private val INTERMEDIATE_REDIRECT_PREFIXES = listOf(
+            "/d/",
+            "/p/",
+            "/videos/",
+            "/emby/",
+            "/jellyfin/",
+            "/items/",
+            "/redirect",
+        )
+        private val DIRECT_MEDIA_EXTENSIONS = listOf(
+            ".mkv", ".mp4", ".mov", ".ts", ".avi", ".flv", ".webm", ".m4v",
+        )
+        private val SIGNED_QUERY_KEYS = setOf(
+            "sign", "signature", "expires", "auth", "auth_key", "token",
+            "ossaccesskeyid", "x-amz-signature", "k", "t", "st", "e", "md5",
+        )
+
+        internal fun isLikelyFinalMediaUrl(previousUrl: HttpUrl, nextUrl: HttpUrl): Boolean {
+            if (sameOrigin(previousUrl, nextUrl)) return false
+            val lowerPath = nextUrl.encodedPath.lowercase(Locale.ROOT)
+            if (INTERMEDIATE_REDIRECT_PREFIXES.any { lowerPath.startsWith(it) }) return false
+            val hasMediaExt = DIRECT_MEDIA_EXTENSIONS.any { lowerPath.endsWith(it) }
+            val hasSignedQuery = nextUrl.queryParameterNames.any { it.lowercase(Locale.ROOT) in SIGNED_QUERY_KEYS }
+            return hasMediaExt || hasSignedQuery
         }
 
         fun isHlsUrl(url: String): Boolean {
@@ -1186,9 +1216,10 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             }
             if (shouldLog) {
                 val elapsed = (System.currentTimeMillis() - prepareStartedAtMs).coerceAtLeast(0L)
+                val targetHost = result.url.toHttpUrlOrNull()?.host.orEmpty()
                 logs.info(
                     "startup_302",
-                    "media=${currentEntry?.id} cached=${result.cached} costMs=${result.costMs} elapsedMs=$elapsed",
+                    "media=${currentEntry?.id} cached=${result.cached} costMs=${result.costMs} elapsedMs=$elapsed host=$targetHost",
                 )
             }
             result.url

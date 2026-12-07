@@ -105,7 +105,8 @@ class StreamRedirectResolverTest {
         assertEquals(cdnTarget, resolved2)
         assertEquals(1, embyHits.get())
         assertEquals(1, alistHits.get())
-        assertEquals(1, cdnHits.get())
+        // Final signed media CDN URL must not be probed with an extra wasted GET bytes=0-0 round-trip
+        assertEquals(0, cdnHits.get())
         assertEquals("GET", embyMethod.get())
         assertEquals("bytes=0-0", embyRange.get())
         assertEquals("MediaVault-Android", embyUa.get())

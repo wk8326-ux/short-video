@@ -62,6 +62,14 @@ import you.deepfuck.shortvideo.update.AppUpdateWork
 import you.deepfuck.shortvideo.update.isUpdateAvailable
 import you.deepfuck.shortvideo.update.sha256Matches
 
+enum class V1PrewarmStage {
+    IDLE,
+    RESOLVING_INFO,
+    RESOLVING_302,
+    READY,
+    FAILED,
+}
+
 data class DualTrackFallbackNotice(
     val fromRouteId: String,
     val fromRouteName: String,
@@ -111,6 +119,7 @@ data class DualTrackUiState(
     val detailError: String? = null,
     val detail: V1MediaDetail? = null,
     val selectedRouteId: String? = null,
+    val prewarmStage: V1PrewarmStage = V1PrewarmStage.IDLE,
     val playerOpen: Boolean = false,
     val playerState: V1PlayerMachineState = V1PlayerMachineState.PREPARING,
     val playerStatusText: String = "正在解析站点线路...",
@@ -752,6 +761,7 @@ class DualTrackViewModel internal constructor(
         prewarmStreamJob?.cancel()
         prewarmStreamJob = null
         prewarmKey = null
+        mutableState.update { it.copy(prewarmStage = V1PrewarmStage.IDLE) }
     }
 
     fun selectRoute(routeId: String) {
@@ -788,6 +798,7 @@ class DualTrackViewModel internal constructor(
         prewarmDeferred?.cancel()
         prewarmStreamJob?.cancel()
         prewarmKey = newKey
+        mutableState.update { it.copy(prewarmStage = V1PrewarmStage.RESOLVING_INFO) }
         prewarmDeferred = viewModelScope.async(Dispatchers.IO) {
             runCatching {
                 val info = engine.playInfo(
@@ -795,18 +806,38 @@ class DualTrackViewModel internal constructor(
                     routeId = targetRoute.routeId,
                     episode = safeEp,
                 )
-                // Fire-and-forget 302 + hot-head/tail prewarm in background so Play click never blocks on it
-                prewarmStreamJob = viewModelScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        playback.prewarmStreamUrl(
-                            url = info.mediaUrl,
-                            headers = info.playbackHeaders,
-                            isHls = info.isHls,
-                            prewarmHotHead = preferences.dualTrackCloudMultiRange,
-                        )
+                val isCloudTrack = targetRoute.isEmbyTrack || targetRoute.isAlistTrack ||
+                    targetRoute.routeId.startsWith("emby:") || targetRoute.routeId.startsWith("alist:")
+                if (info.isHls || !isCloudTrack) {
+                    if (prewarmKey == newKey) {
+                        mutableState.update { it.copy(prewarmStage = V1PrewarmStage.READY) }
+                    }
+                } else {
+                    if (prewarmKey == newKey) {
+                        mutableState.update { it.copy(prewarmStage = V1PrewarmStage.RESOLVING_302) }
+                    }
+                    // Fire-and-forget 302 prewarm in background so Play click never blocks on it
+                    prewarmStreamJob = viewModelScope.launch(Dispatchers.IO) {
+                        val ok = runCatching {
+                            playback.prewarmStreamUrl(
+                                url = info.mediaUrl,
+                                headers = info.playbackHeaders,
+                                isHls = info.isHls,
+                                prewarmHotHead = preferences.dualTrackCloudMultiRange,
+                            )
+                        }.isSuccess
+                        if (prewarmKey == newKey) {
+                            mutableState.update {
+                                it.copy(prewarmStage = if (ok) V1PrewarmStage.READY else V1PrewarmStage.FAILED)
+                            }
+                        }
                     }
                 }
                 info
+            }.onFailure {
+                if (prewarmKey == newKey) {
+                    mutableState.update { it.copy(prewarmStage = V1PrewarmStage.FAILED) }
+                }
             }.getOrNull()
         }
     }
