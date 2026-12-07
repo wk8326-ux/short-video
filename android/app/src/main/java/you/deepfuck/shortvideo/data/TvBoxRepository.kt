@@ -91,6 +91,99 @@ class TvBoxRepository(
         store.updateConfig { it.copy(sites = it.sites.map { source -> if (source.id == id) source.copy(enabled = enabled) else source }) }
     }
 
+    /** Create or update a single CMS type-1 site locally without dropping existing sites. */
+    fun upsertCmsSite(
+        existingId: String?,
+        name: String,
+        api: String,
+        enabled: Boolean = true,
+    ): TvBoxSite {
+        val cleanName = name.trim().ifBlank { "未命名源" }
+        val cleanApi = api.trim()
+        val parsedUrl = cleanApi.toHttpUrlOrNull()
+            ?: throw TvBoxConfigException("请输入有效的 HTTP(S) 接口地址")
+        if (parsedUrl.username.isNotEmpty() || parsedUrl.password.isNotEmpty()) {
+            throw TvBoxConfigException("TVBox 地址不能包含账号密码")
+        }
+        val canonicalApi = parsedUrl.newBuilder().fragment(null).build().toString()
+        var savedSite: TvBoxSite? = null
+        store.updateConfig { config ->
+            val existing = existingId?.let { id -> config.sites.firstOrNull { it.id == id } }
+            if (existing != null) {
+                val updated = existing.copy(
+                    name = cleanName,
+                    api = if (existing.type == 3 && existing.api.startsWith("csp_")) existing.api else canonicalApi,
+                    enabled = enabled,
+                )
+                savedSite = updated
+                config.copy(
+                    sites = config.sites.map { site -> if (site.id == existing.id) updated else site },
+                )
+            } else {
+                val keyBase = cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                    .ifBlank { "cms" }
+                val key = "${keyBase}_${tvBoxDigest(canonicalApi).take(6)}"
+                val decoded = TvBoxConfigCodec.decode(
+                    JSONObject().put(
+                        "sites",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("key", key)
+                                .put("name", cleanName)
+                                .put("type", 1)
+                                .put("api", canonicalApi)
+                                .put("searchable", 1)
+                                .put("enabled", enabled),
+                        ),
+                    ).toString(),
+                    origin = "local:manual",
+                )
+                val nextSite = decoded.sites.first()
+                savedSite = nextSite
+                TvBoxConfigCodec.merge(config, decoded, restoreRemoved = true).let { merged ->
+                    merged.copy(
+                        sites = merged.sites.map { site ->
+                            if (site.id == nextSite.id || TvBoxConfigCodec.fingerprint(site) == TvBoxConfigCodec.fingerprint(nextSite)) {
+                                savedSite = site.copy(name = cleanName, api = canonicalApi, enabled = enabled)
+                                savedSite!!
+                            } else {
+                                site
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        return savedSite ?: throw TvBoxConfigException("保存 TVBox 片源失败")
+    }
+
+    /** Export bundled-format redacted TVBox JSON containing one site or all sites. */
+    fun exportTvBoxJson(siteId: String? = null): String {
+        val targetSites = if (siteId == null) sites() else sites().filter { it.id == siteId }
+        return JSONObject()
+            .put(
+                "sites",
+                JSONArray().apply {
+                    targetSites.forEach { site ->
+                        put(
+                            JSONObject()
+                                .put("key", site.key)
+                                .put("name", site.name)
+                                .put("type", site.type)
+                                .put("api", site.api)
+                                .put("searchable", if (site.searchable) 1 else 0)
+                                .put("enabled", site.enabled)
+                                .apply {
+                                    if (!site.spider.isNullOrBlank()) put("spider", site.spider)
+                                    if (site.ext.isNotBlank()) put("ext", site.ext)
+                                },
+                        )
+                    }
+                },
+            )
+            .toString(2)
+    }
+
     fun disabledSourceIds(): Set<String> = sites().filterNot { it.enabled }.map { it.id }.toSet()
 
     fun moveSource(id: String, delta: Int) {

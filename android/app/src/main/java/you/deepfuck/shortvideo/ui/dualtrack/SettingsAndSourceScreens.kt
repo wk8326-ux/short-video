@@ -23,10 +23,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Logout
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CleaningServices
@@ -36,8 +35,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,6 +63,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,6 +78,7 @@ import you.deepfuck.shortvideo.data.V1ThemeMode
 internal fun SettingsScreen(
     theme: V1ThemeMode,
     sources: List<V1MediaSource>,
+    busySourceIds: Set<String>,
     pingingAll: Boolean,
     onToggleTheme: () -> Unit,
     onPingAll: () -> Unit,
@@ -80,10 +86,9 @@ internal fun SettingsScreen(
     onOpenEditSource: (V1MediaSource) -> Unit,
     onToggleSourceEnabled: (V1MediaSource, Boolean) -> Unit,
     onDeleteSource: (V1MediaSource) -> Unit,
+    onRestoreBundledSources: () -> Unit,
     onCheckUpdate: () -> Unit,
     onClearCaches: () -> Unit,
-    onOpenLegacyLibrary: () -> Unit,
-    onRequestLogout: () -> Unit,
 ) {
     val colors = LocalDualTrackColors.current
 
@@ -169,7 +174,7 @@ internal fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "双轨片源 (${sources.size})",
+                        text = "片源管理 (${sources.size})",
                         color = colors.textSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
@@ -214,13 +219,14 @@ internal fun SettingsScreen(
                             .padding(18.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("暂无配置片源，点击右上角 + 添加 AList 或 TVBox 源", color = colors.textSecondary, fontSize = 12.sp)
+                        Text("暂无配置片源，点击右上角 + 添加 AList、Emby 或 TVBox 源", color = colors.textSecondary, fontSize = 12.sp)
                     }
                 }
             } else {
-                items(sources, key = { it.id }) { src ->
+                items(sources.distinctBy { it.id }, key = { it.id }) { src ->
                     SourceListRow(
                         source = src,
+                        busy = src.id in busySourceIds,
                         onToggleEnabled = { onToggleSourceEnabled(src, it) },
                         onEdit = { onOpenEditSource(src) },
                         onDelete = { onDeleteSource(src) },
@@ -238,6 +244,13 @@ internal fun SettingsScreen(
                         .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp)),
                 ) {
                     SettingsActionRow(
+                        icon = Icons.Outlined.RestartAlt,
+                        title = "恢复默认 TVBox 片源",
+                        subtitle = "重置应用内置 5 个默认片源（保留你的 AList 配置）",
+                        onClick = onRestoreBundledSources,
+                    )
+                    HorizontalDivider(color = colors.borderSubtle)
+                    SettingsActionRow(
                         icon = Icons.Outlined.SystemUpdate,
                         title = "检查应用更新",
                         subtitle = "当前版本 v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
@@ -247,23 +260,8 @@ internal fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Outlined.CleaningServices,
                         title = "清除本地缓存",
-                        subtitle = "清理 Media3 视频分段与海报图片缓存",
+                        subtitle = "清理本地片源索引、Media3 视频分段与封面缓存",
                         onClick = onClearCaches,
-                    )
-                    HorizontalDivider(color = colors.borderSubtle)
-                    SettingsActionRow(
-                        icon = Icons.AutoMirrored.Outlined.OpenInNew,
-                        title = "经典服务端媒体库",
-                        subtitle = "访问短视频 / 长视频 / ASMR 原有入口",
-                        onClick = onOpenLegacyLibrary,
-                    )
-                    HorizontalDivider(color = colors.borderSubtle)
-                    SettingsActionRow(
-                        icon = Icons.AutoMirrored.Outlined.Logout,
-                        title = "退出登录",
-                        subtitle = "清除本机 Cookie 会话并返回登录页",
-                        danger = true,
-                        onClick = onRequestLogout,
                     )
                 }
             }
@@ -274,6 +272,7 @@ internal fun SettingsScreen(
 @Composable
 private fun SourceListRow(
     source: V1MediaSource,
+    busy: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -318,12 +317,26 @@ private fun SourceListRow(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
-                        .background(if (isAlist) colors.accentSoft else colors.okSoft)
+                        .background(
+                            when {
+                                isAlist -> colors.accentSoft
+                                source.provider == "emby" -> colors.warnSoft
+                                else -> colors.okSoft
+                            },
+                        )
                         .padding(horizontal = 5.dp, vertical = 1.dp),
                 ) {
                     Text(
-                        text = if (isAlist) "AList" else "TVBox",
-                        color = if (isAlist) colors.accent else colors.ok,
+                        text = when {
+                            isAlist -> "AList"
+                            source.provider == "emby" -> "Emby"
+                            else -> "TVBox"
+                        },
+                        color = when {
+                            isAlist -> colors.accent
+                            source.provider == "emby" -> colors.warn
+                            else -> colors.ok
+                        },
                         fontSize = 10.sp,
                     )
                 }
@@ -331,6 +344,7 @@ private fun SourceListRow(
 
             Switch(
                 checked = source.enabled,
+                enabled = !busy,
                 onCheckedChange = onToggleEnabled,
             )
         }
@@ -355,7 +369,7 @@ private fun SourceListRow(
                 )
             }
             Row {
-                IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onEdit, enabled = !busy, modifier = Modifier.size(34.dp)) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
                         contentDescription = "编辑",
@@ -363,11 +377,11 @@ private fun SourceListRow(
                         modifier = Modifier.size(18.dp),
                     )
                 }
-                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onDelete, enabled = !busy, modifier = Modifier.size(34.dp)) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "删除",
-                        tint = colors.danger,
+                        tint = if (busy) colors.textTertiary else colors.danger,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -423,7 +437,18 @@ internal fun SourceEditorDialog(
     preflighting: Boolean,
     preflightResult: V1PreflightResult?,
     onDismiss: () -> Unit,
-    onPreflight: (provider: String, baseUrl: String, rootPath: String, token: String, anonymous: Boolean) -> Unit,
+    onPreflight: (
+        provider: String,
+        baseUrl: String,
+        rootPath: String,
+        token: String,
+        username: String,
+        password: String,
+        anonymous: Boolean,
+        scheme: String,
+        host: String,
+        portText: String,
+    ) -> Unit,
     onSave: (
         sourceId: String?,
         name: String,
@@ -432,10 +457,16 @@ internal fun SourceEditorDialog(
         rootPath: String,
         quality: String,
         token: String,
+        username: String,
+        password: String,
         anonymous: Boolean,
         enabled: Boolean,
+        scheme: String,
+        host: String,
+        portText: String,
     ) -> Unit,
     onImportJson: (String) -> Unit,
+    onExportSource: (V1MediaSource) -> String,
     onToast: (String) -> Unit,
 ) {
     if (!open) return
@@ -449,11 +480,32 @@ internal fun SourceEditorDialog(
     var provider by remember(editingSource) { mutableStateOf(editingSource?.provider ?: "alist") }
     var name by remember(editingSource) { mutableStateOf(editingSource?.name ?: "") }
     var baseUrl by remember(editingSource) { mutableStateOf(editingSource?.baseUrl ?: "") }
+    var scheme by remember(editingSource) { mutableStateOf(editingSource?.scheme ?: "http") }
+    var host by remember(editingSource) { mutableStateOf(editingSource?.host ?: "") }
+    var portText by remember(editingSource) {
+        mutableStateOf(
+            if (editingSource?.provider == "emby") {
+                editingSource.port?.toString() ?: ""
+            } else {
+                "8096"
+            },
+        )
+    }
+    var portManuallyEdited by remember(editingSource) { mutableStateOf(editingSource != null) }
     var rootPath by remember(editingSource) { mutableStateOf(editingSource?.rootPath ?: "/") }
     var quality by remember(editingSource) { mutableStateOf(editingSource?.quality ?: "自动") }
     var token by remember(editingSource) { mutableStateOf("") }
+    var username by remember(editingSource) { mutableStateOf(editingSource?.username ?: "") }
+    var password by remember(editingSource) { mutableStateOf("") }
+    var passwordVisible by remember(editingSource) { mutableStateOf(false) }
     var anonymous by remember(editingSource) { mutableStateOf(editingSource?.anonymous ?: true) }
     var enabled by remember(editingSource) { mutableStateOf(editingSource?.enabled ?: true) }
+
+    val canSubmitCurrentForm = if (provider == "emby") {
+        host.isNotBlank() && username.isNotBlank()
+    } else {
+        baseUrl.isNotBlank()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -504,7 +556,7 @@ internal fun SourceEditorDialog(
 
                 if (importTab && !isEdit) {
                     Text(
-                        text = "粘贴符合导出规范的 JSON（包含 sources 数组或 source 对象）：",
+                        text = "支持标准 TVBox JSON（含 sites）、订阅链接 URL、Base64/Hex 或本应用导出 JSON：",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
                     )
@@ -513,7 +565,7 @@ internal fun SourceEditorDialog(
                         onValueChange = { importJsonText = it },
                         minLines = 5,
                         maxLines = 8,
-                        placeholder = { Text("{\"sources\": [{\"name\": \"...\", \"provider\": \"tvbox\", \"baseUrl\": \"https://...\"}]}") },
+                        placeholder = { Text("https://... 或 {\"sites\": [...]} 或 {\"sources\": [...]}") },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = colors.accent,
                             unfocusedBorderColor = colors.borderSubtle,
@@ -524,7 +576,7 @@ internal fun SourceEditorDialog(
                     )
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("alist" to "AList 302", "tvbox" to "TVBox CMS").forEach { (pKey, pLabel) ->
+                        listOf("alist" to "AList 302", "emby" to "Emby 服", "tvbox" to "TVBox CMS").forEach { (pKey, pLabel) ->
                             val active = provider == pKey || (pKey == "alist" && provider == "openlist")
                             Box(
                                 modifier = Modifier
@@ -536,7 +588,12 @@ internal fun SourceEditorDialog(
                                         if (active) colors.accentBorder else colors.borderSubtle,
                                         RoundedCornerShape(8.dp),
                                     )
-                                    .clickable { provider = pKey }
+                                    .clickable {
+                                        provider = pKey
+                                        if (pKey == "emby" && !portManuallyEdited && portText.isBlank()) {
+                                            portText = if (scheme == "https") "8920" else "8096"
+                                        }
+                                    }
                                     .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -554,31 +611,153 @@ internal fun SourceEditorDialog(
                         value = name,
                         onValueChange = { name = it },
                         singleLine = true,
-                        label = { Text("片源名称") },
+                        label = { Text(if (provider == "emby") "片源名称（可选，留空自动用服务器名）" else "片源名称") },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it },
-                        singleLine = true,
-                        label = { Text(if (provider == "tvbox") "CMS API / 订阅地址" else "AList 站点地址") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (provider != "tvbox") {
+                    if (provider == "emby") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf("http" to "HTTP", "https" to "HTTPS").forEach { (sKey, sLabel) ->
+                                val active = scheme.equals(sKey, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) colors.accentSoft else colors.bgPanel)
+                                        .border(
+                                            1.dp,
+                                            if (active) colors.accentBorder else colors.borderSubtle,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .clickable {
+                                            scheme = sKey
+                                            if (!portManuallyEdited) {
+                                                portText = if (sKey == "https") "8920" else "8096"
+                                            }
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = sLabel,
+                                        color = if (active) colors.accent else colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = portText,
+                                onValueChange = { input ->
+                                    portManuallyEdited = true
+                                    portText = input.filter { it.isDigit() }.take(5)
+                                },
+                                singleLine = true,
+                                label = { Text("端口（可留空）") },
+                                placeholder = { Text(if (scheme == "https") "8920 / 443" else "8096 / 80") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                         OutlinedTextField(
-                            value = rootPath,
-                            onValueChange = { rootPath = it },
+                            value = host,
+                            onValueChange = { host = it },
                             singleLine = true,
-                            label = { Text("根目录路径") },
+                            label = { Text("服务器地址（IP 或域名）") },
+                            placeholder = { Text("例如 192.168.1.10 或 emby.example.com") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
-                            value = token,
-                            onValueChange = { token = it; if (it.isNotBlank()) anonymous = false },
+                            value = username,
+                            onValueChange = { username = it },
                             singleLine = true,
-                            label = { Text(if (isEdit) "AList Token（留空不修改，仅存后端）" else "AList Token（可选）") },
+                            label = { Text("用户名") },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            singleLine = true,
+                            label = { Text(if (isEdit) "密码（留空保持原密码）" else "密码（免密账号可留空）") },
+                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("启用此片源", color = colors.textSecondary, fontSize = 12.sp)
+                            Switch(checked = enabled, onCheckedChange = { enabled = it })
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            singleLine = true,
+                            label = { Text(if (provider == "tvbox") "CMS API / 订阅地址" else "AList 站点地址") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (provider != "tvbox") {
+                            OutlinedTextField(
+                                value = rootPath,
+                                onValueChange = { rootPath = it },
+                                singleLine = true,
+                                label = { Text("根目录路径") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = token,
+                                onValueChange = {
+                                    token = it
+                                    if (it.isNotBlank()) anonymous = false
+                                },
+                                singleLine = true,
+                                label = { Text(if (isEdit) "AList Token（留空保持原有，仅存本机）" else "AList Token（可选，仅存本机直连）") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = username,
+                                    onValueChange = {
+                                        username = it
+                                        if (it.isNotBlank()) anonymous = false
+                                    },
+                                    singleLine = true,
+                                    label = { Text("用户名（可选）") },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = {
+                                        password = it
+                                        if (it.isNotBlank()) anonymous = false
+                                    },
+                                    singleLine = true,
+                                    label = { Text("密码（可选）") },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("启用此片源", color = colors.textSecondary, fontSize = 12.sp)
+                                Switch(checked = enabled, onCheckedChange = { enabled = it })
+                            }
+                        }
                     }
                     OutlinedTextField(
                         value = quality,
@@ -594,8 +773,22 @@ internal fun SourceEditorDialog(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         OutlinedButton(
-                            onClick = { onPreflight(provider, baseUrl, rootPath, token, anonymous) },
-                            enabled = !preflighting && baseUrl.isNotBlank(),
+                            onClick = {
+                                val effectiveAnon = anonymous && token.isBlank() && username.isBlank() && password.isBlank()
+                                onPreflight(
+                                    provider,
+                                    baseUrl,
+                                    rootPath,
+                                    token,
+                                    username,
+                                    password,
+                                    effectiveAnon,
+                                    scheme,
+                                    host,
+                                    portText,
+                                )
+                            },
+                            enabled = !preflighting && canSubmitCurrentForm,
                             shape = RoundedCornerShape(8.dp),
                         ) {
                             if (preflighting) {
@@ -605,12 +798,12 @@ internal fun SourceEditorDialog(
                             Text("连通性预检", fontSize = 12.sp)
                         }
 
-                        if (isEdit && editingSource?.provider == "tvbox") {
+                        if (editingSource != null) {
                             TextButton(
                                 onClick = {
-                                    val exported = editingSource.toRedactedExportJson()
+                                    val exported = onExportSource(editingSource)
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("tvbox-source", exported))
+                                    cm.setPrimaryClip(ClipData.newPlainText("media-source", exported))
                                     onToast("已复制脱敏配置 JSON（不含凭据）")
                                 },
                             ) {
@@ -653,20 +846,27 @@ internal fun SourceEditorDialog(
                     if (importTab && !isEdit) {
                         onImportJson(importJsonText)
                     } else {
+                        val effectiveAnon = anonymous && token.isBlank() && username.isBlank() && password.isBlank()
+                        val resolvedName = if (provider == "emby") name else name.ifBlank { "未命名源" }
                         onSave(
                             editingSource?.id,
-                            name.ifBlank { "未命名源" },
+                            resolvedName,
                             provider,
                             baseUrl,
                             rootPath,
                             quality,
                             token,
-                            anonymous,
+                            username,
+                            password,
+                            effectiveAnon,
                             enabled,
+                            scheme,
+                            host,
+                            portText,
                         )
                     }
                 },
-                enabled = !saving && (if (importTab && !isEdit) importJsonText.isNotBlank() else baseUrl.isNotBlank()),
+                enabled = !saving && (if (importTab && !isEdit) importJsonText.isNotBlank() else canSubmitCurrentForm),
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,

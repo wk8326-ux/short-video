@@ -1,1 +1,0 @@
-"""Short-video gateway package."""

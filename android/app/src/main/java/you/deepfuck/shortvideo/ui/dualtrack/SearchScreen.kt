@@ -77,7 +77,7 @@ internal fun SearchScreen(
                 value = query,
                 onValueChange = { onQueryChange(it, false) },
                 singleLine = true,
-                placeholder = { Text("聚合搜索 AList 网盘 + TVBox 影视", fontSize = 13.sp) },
+                placeholder = { Text("聚合搜索 AList 网盘 + Emby + TVBox", fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -182,7 +182,7 @@ internal fun SearchScreen(
                     EmptyStateView(
                         icon = Icons.Outlined.Search,
                         title = "输入片名跨源搜索",
-                        subtitle = "支持按片名/年份自动去重合并多条网盘与 TVBox 线路。",
+                        subtitle = "支持按片名/年份自动去重合并网盘、Emby 与 TVBox 线路。",
                     )
                 }
             }
@@ -238,7 +238,7 @@ internal fun SearchScreen(
                         }
                     }
                 }
-                items(results, key = { it.id }) { item ->
+                items(results.distinctBy { it.id }, key = { it.id }) { item ->
                     PosterCard(
                         item = item,
                         imageLoader = imageLoader,

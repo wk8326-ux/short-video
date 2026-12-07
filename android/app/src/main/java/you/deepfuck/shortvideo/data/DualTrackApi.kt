@@ -244,6 +244,46 @@ class DualTrackApi(
         )
     }
 
+    fun setSourceEnabled(source: V1MediaSource, enabled: Boolean): V1MediaSource {
+        val patchTarget = baseUrl.newBuilder()
+            .addPathSegments("api/v1/sources")
+            .addPathSegment(source.id)
+            .addPathSegment("enabled")
+            .build()
+        val patchBody = JSONObject()
+            .put("enabled", enabled)
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        return try {
+            V1MediaSource.fromJson(
+                executeJson(
+                    Request.Builder()
+                        .url(patchTarget)
+                        .patch(patchBody)
+                        .build(),
+                ),
+            )
+        } catch (error: ApiException) {
+            if (error.statusCode != 404 && error.statusCode != 405) {
+                throw error
+            }
+            val cleanRoot = source.rootPath.trim().ifBlank { "/" }
+            val roots = source.rootPaths.ifEmpty { listOf(cleanRoot) }
+            val fallbackPayload = JSONObject()
+                .put("name", source.name)
+                .put("provider", source.provider)
+                .put("baseUrl", source.baseUrl)
+                .put("rootPath", cleanRoot)
+                .put("rootPaths", JSONArray(roots))
+                .put("section", source.section)
+                .put("anonymous", source.anonymous)
+                .put("token", "")
+                .put("quality", source.quality.ifBlank { "自动" })
+                .put("enabled", enabled)
+            updateSource(source.id, fallbackPayload)
+        }
+    }
+
     fun deleteSource(sourceId: String) {
         val target = baseUrl.newBuilder()
             .addPathSegments("api/v1/sources")

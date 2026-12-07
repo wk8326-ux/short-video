@@ -43,8 +43,7 @@ import you.deepfuck.shortvideo.data.V1ThemeMode
 import you.deepfuck.shortvideo.ui.dualtrack.DualTrackApp
 
 /**
- * Primary launcher entry hosting the native Dual-Track (AList + TVBox) Compose client.
- * Keeps legacy MainActivity reachable from Settings for classic feeds/ASMR.
+ * Primary launcher entry hosting the standalone Dual-Track (AList + TVBox) Compose client.
  */
 class TvBoxActivity : ComponentActivity() {
     private val viewModel by viewModels<DualTrackViewModel>()
@@ -79,7 +78,7 @@ class TvBoxActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WorkManager.getInstance(this).cancelAllWorkByTag(CatalogSyncWorker.TAG)
+        runCatching { WorkManager.getInstance(this).cancelAllWorkByTag(CatalogSyncWorker.TAG) }
         val filter = IntentFilter(ACTION_PIP_TOGGLE)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(pipReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -115,10 +114,6 @@ class TvBoxActivity : ComponentActivity() {
                 onPipRequested = ::enterPip,
                 onDownloadAppUpdate = ::downloadAppUpdate,
                 onInstallAppUpdate = ::installAppUpdate,
-                onOpenLegacyLibrary = {
-                    viewModel.onBackgrounded()
-                    startActivity(Intent(this, MainActivity::class.java))
-                },
             )
         }
     }

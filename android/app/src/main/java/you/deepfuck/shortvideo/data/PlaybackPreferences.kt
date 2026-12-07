@@ -380,6 +380,16 @@ class PlaybackPreferences(context: Context) {
         get() = preferences.getString(KEY_DUAL_TRACK_ASPECT, "FIT") ?: "FIT"
         set(value) = preferences.edit().putString(KEY_DUAL_TRACK_ASPECT, value).apply()
 
+    var dualTrackSelectedSourceId: String?
+        get() = preferences.getString(KEY_DUAL_TRACK_SELECTED_SOURCE_ID, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                preferences.edit().remove(KEY_DUAL_TRACK_SELECTED_SOURCE_ID).apply()
+            } else {
+                preferences.edit().putString(KEY_DUAL_TRACK_SELECTED_SOURCE_ID, value).apply()
+            }
+        }
+
     fun dualTrackSelectedRoute(itemId: String): String? =
         if (itemId.isBlank()) null
         else preferences.getString("$KEY_DUAL_TRACK_ROUTE:$itemId", null)?.takeIf { it.isNotBlank() }
@@ -458,6 +468,7 @@ class PlaybackPreferences(context: Context) {
         const val KEY_DUAL_TRACK_ASPECT = "dual_track_aspect"
         const val KEY_DUAL_TRACK_ROUTE = "dual_track_route"
         const val KEY_DUAL_TRACK_SEARCH_HISTORY = "dual_track_search_history"
+        const val KEY_DUAL_TRACK_SELECTED_SOURCE_ID = "dual_track_selected_source_id"
         const val FEED_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1_000
         const val FEED_CACHE_ITEM_LIMIT = 180
         const val SEARCH_HISTORY_LIMIT = 10

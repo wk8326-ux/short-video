@@ -125,4 +125,58 @@ class DualTrackApiTest {
         assertTrue(proxy.isHls)
         assertTrue(api.resolvePlaybackUrl(proxy.mediaUrl).contains("/api/v1/stream/proxy?token=abc"))
     }
+
+    @Test
+    fun setSourceEnabledUsesPatchAndPreservesSectionOnPutFallback() {
+        val asmrSource = V1MediaSource(
+            id = "asmr",
+            name = "中文音声",
+            provider = "alist",
+            protocol = "AList · 302 直链",
+            baseUrl = "https://alist.example.com",
+            rootPath = "/asmr",
+            rootPaths = listOf("/asmr", "/asmr2"),
+            section = "asmr",
+            anonymous = true,
+            usernameConfigured = false,
+            tokenConfigured = false,
+            quality = "自动",
+            latencyMs = 120,
+            circuitState = "CLOSED",
+            failCount = 0,
+            cooldownUntil = null,
+            health = "good",
+            enabled = true,
+            videos = 0,
+            bytes = 0L,
+        )
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"id":"asmr","name":"中文音声","provider":"alist","section":"asmr","rootPath":"/asmr","rootPaths":["/asmr","/asmr2"],"enabled":false}""",
+            ),
+        )
+        val patched = api.setSourceEnabled(asmrSource, false)
+        assertEquals(false, patched.enabled)
+        assertEquals("asmr", patched.section)
+        val patchReq = server.takeRequest()
+        assertEquals("PATCH", patchReq.method)
+        assertEquals("/api/v1/sources/asmr/enabled", patchReq.requestUrl?.encodedPath)
+
+        // Fallback to PUT when older server returns 405, still preserving original section and rootPaths
+        server.enqueue(MockResponse().setResponseCode(405).setBody("""{"detail":"Method Not Allowed"}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"id":"asmr","name":"中文音声","provider":"alist","section":"asmr","rootPath":"/asmr","rootPaths":["/asmr","/asmr2"],"enabled":false}""",
+            ),
+        )
+        api.setSourceEnabled(asmrSource, false)
+        assertEquals("PATCH", server.takeRequest().method)
+        val putReq = server.takeRequest()
+        assertEquals("PUT", putReq.method)
+        assertEquals("/api/v1/sources/asmr", putReq.requestUrl?.encodedPath)
+        val putBody = putReq.body.readUtf8()
+        assertTrue(putBody.contains("\"section\":\"asmr\""))
+        assertTrue(putBody.contains("/asmr2"))
+    }
 }

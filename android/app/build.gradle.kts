@@ -15,7 +15,7 @@ val signingProperties = Properties().apply {
 }
 
 val bundleTvBoxConfig by tasks.registering(Sync::class) {
-    from(rootProject.file("../frontend/public")) { include("tvbox.json") }
+    from(rootProject.file("app/config")) { include("tvbox.json") }
     into(layout.buildDirectory.dir("generated/tvboxAssets"))
 }
 
@@ -27,8 +27,8 @@ android {
         applicationId = "you.deepfuck.shortvideo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 220
-        versionName = "2.0.0"
+        versionCode = 225
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true

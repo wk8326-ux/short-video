@@ -43,6 +43,7 @@ enum class V1QualityFilter(val apiValue: String, val label: String) {
 enum class V1SourceFilter(val apiValue: String, val label: String) {
     ALL("all", "全部"),
     ALIST("alist", "网盘"),
+    EMBY("emby", "Emby"),
     TVBOX("tvbox", "TVBox"),
 }
 
@@ -201,6 +202,9 @@ data class V1MediaRoute(
 
     val isAlistTrack: Boolean
         get() = provider.equals("alist", ignoreCase = true) || provider.equals("openlist", ignoreCase = true)
+
+    val isEmbyTrack: Boolean
+        get() = provider.equals("emby", ignoreCase = true)
 
     companion object {
         fun fromJson(obj: JSONObject): V1MediaRoute = V1MediaRoute(
@@ -404,6 +408,10 @@ data class V1MediaSource(
     val enabled: Boolean,
     val videos: Int,
     val bytes: Long,
+    val scheme: String = "http",
+    val host: String = "",
+    val port: Int? = null,
+    val username: String = "",
 ) {
     fun toRedactedExportJson(): String = JSONObject()
         .put("version", "v1-tvbox-export")
@@ -414,6 +422,10 @@ data class V1MediaSource(
                 .put("name", name)
                 .put("provider", provider)
                 .put("baseUrl", baseUrl)
+                .put("scheme", scheme)
+                .put("host", host)
+                .put("port", port ?: JSONObject.NULL)
+                .put("username", username)
                 .put("rootPath", rootPath)
                 .put("quality", quality)
                 .put("enabled", enabled)
@@ -426,6 +438,7 @@ data class V1MediaSource(
         fun fromJson(obj: JSONObject): V1MediaSource {
             val latency = if (obj.isNull("latencyMs") || !obj.has("latencyMs")) null else obj.optInt("latencyMs")
             val cooldown = if (obj.isNull("cooldownUntil") || !obj.has("cooldownUntil")) null else obj.optLong("cooldownUntil")
+            val portVal = if (obj.isNull("port") || !obj.has("port")) null else obj.optInt("port").takeIf { it in 1..65535 }
             return V1MediaSource(
                 id = obj.optString("id", ""),
                 name = obj.optString("name", "未命名源"),
@@ -447,6 +460,10 @@ data class V1MediaSource(
                 enabled = obj.optBoolean("enabled", true),
                 videos = obj.optInt("videos", 0),
                 bytes = obj.optLong("bytes", 0L),
+                scheme = obj.optString("scheme", "http").ifBlank { "http" },
+                host = obj.optString("host", ""),
+                port = portVal,
+                username = obj.optString("username", ""),
             )
         }
     }
@@ -470,21 +487,44 @@ data class V1PreflightResult(
     }
 }
 
+data class V1CatalogCategory(
+    val id: String,
+    val name: String,
+)
+
+data class V1AlistFolderTile(
+    val path: String,
+    val name: String,
+    val thumb: String = "",
+)
+
 data class V1ExploreResponse(
     val categories: List<String>,
     val hero: List<V1MediaItem>,
     val items: List<V1MediaItem>,
     val total: Int,
+    val categoryItems: List<V1CatalogCategory> = categories.map {
+        V1CatalogCategory(id = if (it == "全部") "" else it, name = it)
+    },
+    val folders: List<V1AlistFolderTile> = emptyList(),
+    val currentFolderPath: String? = null,
+    val page: Int = 1,
+    val hasMore: Boolean = false,
 ) {
     companion object {
-        fun fromJson(obj: JSONObject): V1ExploreResponse = V1ExploreResponse(
-            categories = obj.optJSONArray("categories").toStringList().ifEmpty {
-                listOf("全部", "剧集", "电影", "动漫", "纪录片", "综艺")
-            },
-            hero = obj.optJSONArray("hero").toObjectList(V1MediaItem::fromJson),
-            items = obj.optJSONArray("items").toObjectList(V1MediaItem::fromJson),
-            total = obj.optInt("total", 0),
-        )
+        fun fromJson(obj: JSONObject): V1ExploreResponse {
+            val cats = obj.optJSONArray("categories").toStringList().ifEmpty {
+                listOf("全部")
+            }
+            return V1ExploreResponse(
+                categories = cats,
+                hero = obj.optJSONArray("hero").toObjectList(V1MediaItem::fromJson),
+                items = obj.optJSONArray("items").toObjectList(V1MediaItem::fromJson),
+                total = obj.optInt("total", 0),
+                page = obj.optInt("page", 1).coerceAtLeast(1),
+                hasMore = obj.optBoolean("has_more", false),
+            )
+        }
     }
 }
 

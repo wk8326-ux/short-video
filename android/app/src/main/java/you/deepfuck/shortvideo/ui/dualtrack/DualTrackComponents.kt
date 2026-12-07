@@ -274,8 +274,17 @@ internal fun SourceBadgePill(badge: V1SourceBadge) {
     val colors = LocalDualTrackColors.current
     val isAlist = badge.provider.equals("alist", ignoreCase = true) ||
         badge.provider.equals("openlist", ignoreCase = true)
-    val bg = if (isAlist) colors.accentSoft else colors.okSoft
-    val fg = if (isAlist) colors.accent else colors.ok
+    val isEmby = badge.provider.equals("emby", ignoreCase = true)
+    val bg = when {
+        isAlist -> colors.accentSoft
+        isEmby -> colors.warnSoft
+        else -> colors.okSoft
+    }
+    val fg = when {
+        isAlist -> colors.accent
+        isEmby -> colors.warn
+        else -> colors.ok
+    }
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(4.dp))

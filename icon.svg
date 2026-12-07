@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="plateBg" cx="256" cy="54" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2840"/>
+      <stop offset="55%" stop-color="#0D121F"/>
+      <stop offset="100%" stop-color="#06080E"/>
+    </radialGradient>
+    <radialGradient id="ambient" cx="252" cy="256" r="195" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#34A853" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fg0" x1="396.0" y1="283.7" x2="147.0" y2="427.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4335"/>
+      <stop offset="52%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FBBC04"/>
+    </linearGradient>
+    <linearGradient id="ig0" x1="195.0" y1="344.3" x2="195.0" y2="167.7" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C5221F"/>
+      <stop offset="100%" stop-color="#9A1B14"/>
+    </linearGradient>
+    <linearGradient id="sg0" x1="396.0" y1="283.7" x2="368.3" y2="299.7" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020617" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fg1" x1="147.0" y1="372.0" x2="147.0" y2="84.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A73E8"/>
+      <stop offset="52%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="ig1" x1="195.0" y1="167.7" x2="348.0" y2="256.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#174EA6"/>
+      <stop offset="100%" stop-color="#0D3B8C"/>
+    </linearGradient>
+    <linearGradient id="sg1" x1="147.0" y1="372.0" x2="147.0" y2="340.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020617" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fg2" x1="195.0" y1="112.2" x2="444.0" y2="256.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F9D58"/>
+      <stop offset="52%" stop-color="#34A853"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <linearGradient id="ig2" x1="348.0" y1="256.0" x2="195.0" y2="344.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#137333"/>
+      <stop offset="100%" stop-color="#0A5C2B"/>
+    </linearGradient>
+    <linearGradient id="sg2" x1="195.0" y1="112.2" x2="222.7" y2="128.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020617" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="outerTriClip">
+      <path d="M 353.93 204.00 Q 444.00 256.00 353.93 308.00 L 237.07 375.47 Q 147.00 427.47 147.00 323.47 L 147.00 188.53 Q 147.00 84.53 237.07 136.53 Z"/>
+    </clipPath>
+    <filter id="drop" x="-15%" y="-15%" width="135%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.68"/>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#plateBg)"/>
+  <rect width="512" height="512" fill="url(#ambient)"/>
+
+  <g filter="url(#drop)">
+    <g clip-path="url(#outerTriClip)">
+      <path d="M 195.00 344.33 L 195.00 167.67 L 223.00 183.83 L 223.00 328.17 Z" fill="url(#ig0)"/>
+      <path d="M 195.00 167.67 L 348.00 256.00 L 320.00 272.17 L 195.00 200.00 Z" fill="url(#ig1)"/>
+      <path d="M 348.00 256.00 L 195.00 344.33 L 195.00 312.00 L 320.00 239.83 Z" fill="url(#ig2)"/>
+      <path d="M 396.00 283.71 L 147.00 427.47 L 147.00 372.05 L 348.00 256.00 Z" fill="url(#fg0)"/>
+      <path d="M 396.00 283.71 L 368.29 299.71 L 320.29 272.00 L 348.00 256.00 Z" fill="url(#sg0)"/>
+      <path d="M 147.00 372.05 L 147.00 84.53 L 195.00 112.24 L 195.00 344.33 Z" fill="url(#fg1)"/>
+      <path d="M 147.00 372.05 L 147.00 340.05 L 195.00 312.33 L 195.00 344.33 Z" fill="url(#sg1)"/>
+      <path d="M 195.00 112.24 L 444.00 256.00 L 396.00 283.71 L 195.00 167.67 Z" fill="url(#fg2)"/>
+      <path d="M 195.00 112.24 L 222.71 128.24 L 222.71 183.67 L 195.00 167.67 Z" fill="url(#sg2)"/>
+    </g>
+  </g>
+</svg>

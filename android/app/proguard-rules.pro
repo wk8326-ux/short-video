@@ -6,3 +6,6 @@
 # Downloaded dex plugins reference these host-library names directly.
 -keep class okhttp3.** { *; }
 -keep class okio.** { *; }
+-keepclassmembers class * extends androidx.lifecycle.AndroidViewModel {
+    public <init>(android.app.Application);
+}

@@ -22,23 +22,36 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,34 +64,72 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import you.deepfuck.shortvideo.data.V1AlistFolderTile
+import you.deepfuck.shortvideo.data.V1CatalogCategory
 import you.deepfuck.shortvideo.data.V1MediaItem
+import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1QualityFilter
 import you.deepfuck.shortvideo.data.V1SortMode
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun CatalogScreen(
-    categories: List<String>,
+    sources: List<V1MediaSource>,
+    selectedSourceId: String?,
+    categoryItems: List<V1CatalogCategory>,
     selectedCategory: String,
+    selectedCategoryId: String,
+    folders: List<V1AlistFolderTile>,
+    currentFolderPath: String?,
     sortMode: V1SortMode,
     qualityFilter: V1QualityFilter,
     heroItems: List<V1MediaItem>,
     items: List<V1MediaItem>,
     loading: Boolean,
+    loadingMore: Boolean,
+    hasMore: Boolean,
     error: String?,
     imageLoader: ImageLoader,
     resolveImageUrl: (String?, Int) -> String,
-    onSelectCategory: (String) -> Unit,
+    onSelectSource: (String?) -> Unit,
+    onSelectCategory: (V1CatalogCategory) -> Unit,
+    onOpenFolder: (String) -> Unit,
+    onNavigateUpFolder: () -> Unit,
     onCycleSort: () -> Unit,
     onToggleQuality: () -> Unit,
     onOpenHistory: () -> Unit,
     onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
     onOpenDetail: (V1MediaItem) -> Unit,
 ) {
     val colors = LocalDualTrackColors.current
+    val enabledSources = remember(sources) { sources.filter { it.enabled } }
+    val activeSource = remember(enabledSources, selectedSourceId) {
+        selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
+    }
+    var sourceMenuExpanded by remember { mutableStateOf(false) }
+
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(selectedSourceId, selectedCategoryId, selectedCategory, currentFolderPath) {
+        gridState.scrollToItem(0)
+    }
+    LaunchedEffect(gridState, hasMore, loading, loadingMore, items.size) {
+        snapshotFlow {
+            val layoutInfo = gridState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to layoutInfo.totalItemsCount
+        }
+            .distinctUntilChanged()
+            .collect { (lastVisible, totalCount) ->
+                if (hasMore && !loading && !loadingMore && totalCount > 0 && lastVisible >= totalCount - 6) {
+                    onLoadMore()
+                }
+            }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Header
+        // Top Header with compact Source Switcher + Refresh & History icon buttons
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -87,12 +138,132 @@ internal fun CatalogScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = "影视片库",
-                color = colors.textPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Box {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { sourceMenuExpanded = true }
+                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = activeSource?.name ?: "全部聚合",
+                        color = colors.textPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = "切换片源",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = sourceMenuExpanded,
+                    onDismissRequest = { sourceMenuExpanded = false },
+                    modifier = Modifier.background(colors.bgCard),
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "全部聚合",
+                                    color = if (activeSource == null) colors.accent else colors.textPrimary,
+                                    fontWeight = if (activeSource == null) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        },
+                        trailingIcon = if (activeSource == null) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            sourceMenuExpanded = false
+                            onSelectSource(null)
+                        },
+                    )
+                    enabledSources.forEach { src ->
+                        val selected = activeSource?.id == src.id
+                        val isAlist = src.provider == "alist" || src.provider == "openlist"
+                        val isEmby = src.provider == "emby"
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = src.name,
+                                        color = if (selected) colors.accent else colors.textPrimary,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(
+                                                when {
+                                                    isAlist -> colors.accentSoft
+                                                    isEmby -> colors.warnSoft
+                                                    else -> colors.okSoft
+                                                },
+                                            )
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                isAlist -> "AList"
+                                                isEmby -> "Emby"
+                                                else -> "TVBox"
+                                            },
+                                            color = when {
+                                                isAlist -> colors.accent
+                                                isEmby -> colors.warn
+                                                else -> colors.ok
+                                            },
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                }
+                            },
+                            trailingIcon = if (selected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Check,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                sourceMenuExpanded = false
+                                onSelectSource(src.id)
+                            },
+                        )
+                    }
+                }
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onRefresh) {
                     Icon(
@@ -114,6 +285,7 @@ internal fun CatalogScreen(
         }
 
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Fixed(3),
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 18.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -131,7 +303,7 @@ internal fun CatalogScreen(
                 }
             }
 
-            // Category + Pure-icon Sort & Quality Filter Row
+            // Dynamic Category + Pure-icon Sort & Quality Filter Row
             item(span = { GridItemSpan(3) }) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -142,8 +314,11 @@ internal fun CatalogScreen(
                         modifier = Modifier.weight(1f),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(categories) { category ->
-                            val active = category == selectedCategory
+                        items(
+                            categoryItems.distinctBy { "${it.id}:${it.name}" },
+                            key = { "${it.id}:${it.name}" },
+                        ) { category ->
+                            val active = category.id == selectedCategoryId && category.name == selectedCategory
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -157,7 +332,7 @@ internal fun CatalogScreen(
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 Text(
-                                    text = category,
+                                    text = category.name,
                                     color = if (active) colors.textOnAccent else colors.textSecondary,
                                     fontSize = 12.sp,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
@@ -214,7 +389,75 @@ internal fun CatalogScreen(
                 }
             }
 
-            if (loading && items.isEmpty()) {
+            val showBreadcrumb = activeSource?.provider == "alist" &&
+                !currentFolderPath.isNullOrBlank() &&
+                currentFolderPath != activeSource.rootPath
+            if (showBreadcrumb) {
+                item(span = { GridItemSpan(3) }) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.bgPanel)
+                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = currentFolderPath.orEmpty(),
+                                color = colors.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onNavigateUpFolder)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "返回上级",
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "返回",
+                                color = colors.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (folders.isNotEmpty() && !(loading && items.isEmpty())) {
+                items(folders.distinctBy { it.path }, key = { "folder:${it.path}" }) { folder ->
+                    FolderTileCard(
+                        folder = folder,
+                        onClick = { onOpenFolder(folder.path) },
+                    )
+                }
+            }
+
+            if (loading && items.isEmpty() && folders.isEmpty()) {
                 item(span = { GridItemSpan(3) }) {
                     Box(
                         modifier = Modifier
@@ -229,7 +472,7 @@ internal fun CatalogScreen(
                         )
                     }
                 }
-            } else if (!error.isNullOrBlank() && items.isEmpty()) {
+            } else if (!error.isNullOrBlank() && items.isEmpty() && folders.isEmpty()) {
                 item(span = { GridItemSpan(3) }) {
                     EmptyStateView(
                         icon = Icons.Outlined.Movie,
@@ -239,7 +482,7 @@ internal fun CatalogScreen(
                         onAction = onRefresh,
                     )
                 }
-            } else if (items.isEmpty()) {
+            } else if (items.isEmpty() && folders.isEmpty()) {
                 item(span = { GridItemSpan(3) }) {
                     EmptyStateView(
                         icon = Icons.Outlined.Movie,
@@ -249,8 +492,8 @@ internal fun CatalogScreen(
                         onAction = onRefresh,
                     )
                 }
-            } else {
-                items(items, key = { it.id }) { item ->
+            } else if (items.isNotEmpty()) {
+                items(items.distinctBy { it.id }, key = { it.id }) { item ->
                     PosterCard(
                         item = item,
                         imageLoader = imageLoader,
@@ -258,8 +501,92 @@ internal fun CatalogScreen(
                         onClick = { onOpenDetail(item) },
                     )
                 }
+
+                item(span = { GridItemSpan(3) }) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        when {
+                            loadingMore -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Text(
+                                        text = "正在加载更多...",
+                                        color = colors.textTertiary,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+                            hasMore -> {
+                                Text(
+                                    text = "加载更多影片",
+                                    color = colors.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.bgPanel)
+                                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                        .clickable(onClick = onLoadMore)
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "已展示全部 ${items.size} 部内容",
+                                    color = colors.textTertiary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun FolderTileCard(
+    folder: V1AlistFolderTile,
+    onClick: () -> Unit,
+) {
+    val colors = LocalDualTrackColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.bgCard)
+            .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Folder,
+            contentDescription = folder.name,
+            tint = colors.accent,
+            modifier = Modifier.size(28.dp),
+        )
+        Text(
+            text = folder.name,
+            color = colors.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

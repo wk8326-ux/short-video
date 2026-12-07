@@ -101,7 +101,7 @@ internal fun FavoritesScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(favorites, key = { it.itemId }) { fav ->
+                items(favorites.distinctBy { it.itemId }, key = { it.itemId }) { fav ->
                     PosterCard(
                         item = fav.toMediaItem(),
                         imageLoader = imageLoader,
@@ -183,7 +183,7 @@ internal fun HistoryScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(history, key = { it.itemId }) { record ->
+                items(history.distinctBy { it.itemId }, key = { it.itemId }) { record ->
                     val item = record.toMediaItem()
                     val dur = record.durationSec.coerceAtLeast(1.0)
                     val pct = (record.positionSec / dur).toFloat().coerceIn(0f, 1f)

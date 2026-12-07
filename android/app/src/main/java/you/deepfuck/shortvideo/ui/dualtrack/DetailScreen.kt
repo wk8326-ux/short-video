@@ -168,9 +168,9 @@ internal fun DetailScreen(
                         if (loading) {
                             CircularProgressIndicator(
                                 modifier = Modifier
-                                    .size(22.dp)
                                     .align(Alignment.TopEnd)
-                                    .padding(10.dp),
+                                    .padding(10.dp)
+                                    .size(22.dp),
                                 color = Color.White,
                                 strokeWidth = 2.dp,
                             )
@@ -186,6 +186,15 @@ internal fun DetailScreen(
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                         )
+                        if (item.en.isNotBlank() && !item.en.equals(item.title, ignoreCase = true)) {
+                            Text(
+                                text = item.en,
+                                color = colors.textTertiary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -201,6 +210,28 @@ internal fun DetailScreen(
                                 color = colors.textSecondary,
                                 fontSize = 12.sp,
                             )
+                        }
+                        if (item.tags.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                item.tags.distinct().take(6).forEach { tag ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(colors.bgPanel)
+                                            .border(0.5.dp, colors.borderSubtle, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = tag,
+                                            color = colors.textSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

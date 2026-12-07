@@ -798,7 +798,7 @@ internal fun ContextDrawerSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(routes, key = { it.routeId }) { route ->
+                        items(routes.distinctBy { it.routeId }, key = { it.routeId }) { route ->
                             val selected = route.routeId == selectedRouteId
                             Row(
                                 modifier = Modifier

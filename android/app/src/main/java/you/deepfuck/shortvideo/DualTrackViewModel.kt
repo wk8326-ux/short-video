@@ -1,21 +1,20 @@
 package you.deepfuck.shortvideo
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.Configuration
 import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import coil.ImageLoader
 import coil.annotation.ExperimentalCoilApi
-import java.io.File
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,28 +23,33 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import you.deepfuck.shortvideo.data.ApiException
 import you.deepfuck.shortvideo.data.AppUpdateInfo
 import you.deepfuck.shortvideo.data.AppUpdatePhase
 import you.deepfuck.shortvideo.data.AppUpdateUiState
-import you.deepfuck.shortvideo.data.DualTrackApi
+import you.deepfuck.shortvideo.data.LocalDualTrackEngine
+import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.PlaybackPreferences
+import you.deepfuck.shortvideo.data.V1AlistFolderTile
 import you.deepfuck.shortvideo.data.V1AspectMode
 import you.deepfuck.shortvideo.data.V1AudioTrack
+import you.deepfuck.shortvideo.data.V1CatalogCategory
 import you.deepfuck.shortvideo.data.V1DrawerMode
 import you.deepfuck.shortvideo.data.V1FavoriteRecord
 import you.deepfuck.shortvideo.data.V1MainTab
 import you.deepfuck.shortvideo.data.V1MediaDetail
 import you.deepfuck.shortvideo.data.V1MediaItem
 import you.deepfuck.shortvideo.data.V1MediaRoute
+import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1PlayInfo
 import you.deepfuck.shortvideo.data.V1PlayerMachineState
 import you.deepfuck.shortvideo.data.V1PreflightResult
 import you.deepfuck.shortvideo.data.V1QualityFilter
 import you.deepfuck.shortvideo.data.V1SortMode
 import you.deepfuck.shortvideo.data.V1SourceFilter
-import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1ThemeMode
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
 import you.deepfuck.shortvideo.logging.AppLogStore
@@ -62,13 +66,18 @@ data class DualTrackFallbackNotice(
 )
 
 data class DualTrackUiState(
-    val authState: AuthenticationState = AuthenticationState.CHECKING,
-    val authError: String? = null,
-    val loggingIn: Boolean = false,
     val theme: V1ThemeMode = V1ThemeMode.DARK,
     val activeTab: V1MainTab = V1MainTab.CATALOG,
-    val categories: List<String> = listOf("全部", "剧集", "电影", "动漫", "纪录片", "综艺"),
+    val selectedCatalogSourceId: String? = null,
+    val categoryItems: List<V1CatalogCategory> = listOf(V1CatalogCategory("", "全部")),
+    val categories: List<String> = listOf("全部"),
     val selectedCategory: String = "全部",
+    val selectedCategoryId: String = "",
+    val catalogFolders: List<V1AlistFolderTile> = emptyList(),
+    val catalogFolderPath: String? = null,
+    val catalogPage: Int = 1,
+    val catalogHasMore: Boolean = false,
+    val catalogLoadingMore: Boolean = false,
     val sortMode: V1SortMode = V1SortMode.HOT,
     val qualityFilter: V1QualityFilter = V1QualityFilter.ALL,
     val heroItems: List<V1MediaItem> = emptyList(),
@@ -87,6 +96,7 @@ data class DualTrackUiState(
     val searchError: String? = null,
     val searchFailedSources: Int = 0,
     val sources: List<V1MediaSource> = emptyList(),
+    val busySourceIds: Set<String> = emptySet(),
     val pingingAllSources: Boolean = false,
     val preflighting: Boolean = false,
     val preflightResult: V1PreflightResult? = null,
@@ -132,21 +142,37 @@ internal fun resolvePreferredRouteId(
     return (routes.firstOrNull { !it.isOpenCircuit } ?: routes.first()).routeId
 }
 
-class DualTrackViewModel(
+class DualTrackViewModel internal constructor(
     application: Application,
-    private val injectedApi: DualTrackApi? = null,
+    injectedEngine: LocalDualTrackEngine?,
+    private val injectedUpdateFetcher: (() -> AppUpdateInfo)?,
 ) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, null, null)
+
     private val appContext = application.applicationContext
     private val preferences = PlaybackPreferences(appContext)
-    val api: DualTrackApi = injectedApi ?: DualTrackApi(preferences)
+    val engine: LocalDualTrackEngine = injectedEngine ?: LocalDualTrackEngine(appContext)
     val playback: PlaybackEngine = PlaybackEngineProvider.get(appContext)
-    val imageLoader: ImageLoader = api.createImageLoader(appContext)
-    private val workManager = WorkManager.getInstance(appContext)
+    val imageLoader: ImageLoader = engine.createImageLoader(appContext)
+
+    private val workManager: WorkManager by lazy {
+        runCatching { WorkManager.getInstance(appContext) }.getOrElse {
+            WorkManager.initialize(appContext, Configuration.Builder().build())
+            WorkManager.getInstance(appContext)
+        }
+    }
     private val logs = AppLogStore.get(appContext)
+    private val updateHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val mutableState = MutableStateFlow(
         DualTrackUiState(
             theme = V1ThemeMode.fromValue(preferences.dualTrackTheme),
+            selectedCatalogSourceId = preferences.dualTrackSelectedSourceId,
             aspectMode = V1AspectMode.fromValue(preferences.dualTrackAspect),
             recentSearches = preferences.dualTrackRecentSearches(),
         ),
@@ -154,6 +180,7 @@ class DualTrackViewModel(
     val state: StateFlow<DualTrackUiState> = mutableState.asStateFlow()
 
     private var exploreJob: Job? = null
+    private var loadMoreJob: Job? = null
     private var searchJob: Job? = null
     private var detailJob: Job? = null
     private var playJob: Job? = null
@@ -173,7 +200,7 @@ class DualTrackViewModel(
         playback.setOnPlaybackEndedListener {
             viewModelScope.launch { handlePlaybackEnded() }
         }
-        checkAuthAndBootstrap()
+        bootstrapLocalData()
     }
 
     override fun onCleared() {
@@ -182,7 +209,7 @@ class DualTrackViewModel(
     }
 
     fun resolveImageUrl(rawUrl: String?, widthHint: Int = 540): String =
-        api.resolveImageUrl(rawUrl, widthHint)
+        engine.resolveImageUrl(rawUrl, widthHint)
 
     private fun observePlaybackSnapshot() {
         viewModelScope.launch {
@@ -225,80 +252,11 @@ class DualTrackViewModel(
         }
     }
 
-    fun checkAuthAndBootstrap() {
-        viewModelScope.launch {
-            mutableState.update { it.copy(authState = AuthenticationState.CHECKING, authError = null) }
-            try {
-                val authenticated = withContext(Dispatchers.IO) { api.authStatus() }
-                if (authenticated) {
-                    mutableState.update { it.copy(authState = AuthenticationState.SIGNED_IN, authError = null) }
-                    bootstrapSignedInData()
-                } else {
-                    mutableState.update { it.copy(authState = AuthenticationState.SIGNED_OUT) }
-                }
-            } catch (error: Throwable) {
-                val statusCode = (error as? ApiException)?.statusCode
-                if (statusCode == 401) {
-                    mutableState.update { it.copy(authState = AuthenticationState.SIGNED_OUT) }
-                } else {
-                    mutableState.update {
-                        it.copy(
-                            authState = AuthenticationState.SIGNED_OUT,
-                            authError = error.message ?: "无法连接服务器",
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun login(password: String) {
-        if (password.isBlank()) {
-            mutableState.update { it.copy(authError = "请输入访问密码") }
-            return
-        }
-        viewModelScope.launch {
-            mutableState.update { it.copy(loggingIn = true, authError = null) }
-            try {
-                withContext(Dispatchers.IO) { api.login(password) }
-                mutableState.update {
-                    it.copy(
-                        loggingIn = false,
-                        authState = AuthenticationState.SIGNED_IN,
-                        authError = null,
-                    )
-                }
-                bootstrapSignedInData()
-            } catch (error: Throwable) {
-                mutableState.update {
-                    it.copy(
-                        loggingIn = false,
-                        authError = error.message ?: "密码错误或无法登录",
-                    )
-                }
-            }
-        }
-    }
-
-    fun logout() {
-        viewModelScope.launch {
-            playback.stop()
-            withContext(Dispatchers.IO) { api.logout() }
-            mutableState.update {
-                DualTrackUiState(
-                    authState = AuthenticationState.SIGNED_OUT,
-                    theme = it.theme,
-                    aspectMode = it.aspectMode,
-                )
-            }
-        }
-    }
-
-    private fun bootstrapSignedInData() {
-        loadExplore()
+    private fun bootstrapLocalData() {
+        refreshSources()
         refreshFavorites()
         refreshHistory()
-        refreshSources()
+        loadExplore()
     }
 
     fun selectTab(tab: V1MainTab) {
@@ -317,9 +275,87 @@ class DualTrackViewModel(
         mutableState.update { it.copy(theme = next) }
     }
 
+    fun selectCatalogSource(sourceId: String?) {
+        val normalized = sourceId?.takeIf { it.isNotBlank() }
+        if (mutableState.value.selectedCatalogSourceId == normalized) return
+        preferences.dualTrackSelectedSourceId = normalized
+        mutableState.update {
+            it.copy(
+                selectedCatalogSourceId = normalized,
+                selectedCategory = "全部",
+                selectedCategoryId = "",
+                catalogFolderPath = null,
+                catalogFolders = emptyList(),
+                catalogPage = 1,
+                catalogHasMore = false,
+            )
+        }
+        loadExplore()
+    }
+
+    fun selectCategory(category: V1CatalogCategory) {
+        val current = mutableState.value
+        if (current.selectedCategory == category.name &&
+            current.selectedCategoryId == category.id &&
+            current.catalogFolderPath == null
+        ) {
+            return
+        }
+        mutableState.update {
+            it.copy(
+                selectedCategory = category.name,
+                selectedCategoryId = category.id,
+                catalogFolderPath = null,
+                catalogPage = 1,
+                catalogHasMore = false,
+            )
+        }
+        loadExplore()
+    }
+
     fun selectCategory(category: String) {
-        if (mutableState.value.selectedCategory == category) return
-        mutableState.update { it.copy(selectedCategory = category) }
+        val matched = mutableState.value.categoryItems.firstOrNull { it.name == category }
+            ?: V1CatalogCategory(id = if (category == "全部") "" else category, name = category)
+        selectCategory(matched)
+    }
+
+    fun openAlistFolder(folderPath: String) {
+        val clean = folderPath.trim()
+        if (clean.isEmpty()) return
+        mutableState.update {
+            it.copy(
+                catalogFolderPath = clean,
+                catalogPage = 1,
+                catalogHasMore = false,
+            )
+        }
+        loadExplore()
+    }
+
+    fun navigateUpAlistFolder() {
+        val s = mutableState.value
+        val activeSource = s.sources.firstOrNull { it.id == s.selectedCatalogSourceId && it.provider == "alist" }
+            ?: return
+        val current = s.catalogFolderPath ?: return
+        val catRoot = s.selectedCategoryId.takeIf { it.isNotBlank() } ?: activeSource.rootPath
+        if (current == catRoot || current == activeSource.rootPath || current == "/") {
+            mutableState.update { it.copy(catalogFolderPath = null, catalogPage = 1) }
+            loadExplore()
+            return
+        }
+        val parent = current.substringBeforeLast('/').ifBlank { "/" }
+        val nextFolder = if (parent == activeSource.rootPath || !parent.startsWith(activeSource.rootPath)) {
+            null
+        } else {
+            parent
+        }
+        mutableState.update {
+            it.copy(
+                catalogFolderPath = nextFolder,
+                catalogPage = 1,
+                catalogHasMore = false,
+            )
+        }
         loadExplore()
     }
 
@@ -339,44 +375,108 @@ class DualTrackViewModel(
 
     fun loadExplore() {
         exploreJob?.cancel()
+        loadMoreJob?.cancel()
         val s = mutableState.value
+        val enabledIds = s.sources.filter { it.enabled }.map { it.id }.toSet()
+        val effectiveSourceId = s.selectedCatalogSourceId?.takeIf { id ->
+            s.sources.isEmpty() || id in enabledIds
+        }
+        if (s.selectedCatalogSourceId != null && effectiveSourceId == null) {
+            preferences.dualTrackSelectedSourceId = null
+        }
         exploreJob = viewModelScope.launch {
-            mutableState.update { it.copy(catalogLoading = true, catalogError = null) }
+            mutableState.update {
+                it.copy(
+                    selectedCatalogSourceId = effectiveSourceId,
+                    catalogLoading = true,
+                    catalogLoadingMore = false,
+                    catalogError = null,
+                    catalogPage = 1,
+                )
+            }
             try {
                 val res = withContext(Dispatchers.IO) {
-                    api.explore(
+                    engine.explore(
                         category = s.selectedCategory,
                         sort = s.sortMode,
                         quality = s.qualityFilter,
+                        sourceId = effectiveSourceId,
+                        categoryId = s.selectedCategoryId.takeIf { it.isNotBlank() },
+                        folderPath = s.catalogFolderPath,
+                        page = 1,
                     )
                 }
                 mutableState.update {
                     it.copy(
+                        categoryItems = res.categoryItems,
                         categories = res.categories,
                         heroItems = res.hero,
+                        catalogFolders = res.folders,
+                        catalogFolderPath = res.currentFolderPath ?: it.catalogFolderPath,
                         catalogItems = res.items,
+                        catalogPage = 1,
+                        catalogHasMore = res.hasMore,
                         catalogLoading = false,
+                        catalogLoadingMore = false,
                         catalogError = null,
                     )
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    mutableState.update {
-                        it.copy(
-                            catalogLoading = false,
-                            catalogError = error.message ?: "片库加载失败",
-                        )
-                    }
+                mutableState.update {
+                    it.copy(
+                        catalogLoading = false,
+                        catalogLoadingMore = false,
+                        catalogError = error.message ?: "片库加载失败",
+                    )
                 }
+            }
+        }
+    }
+
+    fun loadMoreExplore() {
+        val s = mutableState.value
+        if (s.catalogLoading || s.catalogLoadingMore || !s.catalogHasMore) return
+        val nextPage = s.catalogPage + 1
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            mutableState.update { it.copy(catalogLoadingMore = true) }
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    engine.explore(
+                        category = s.selectedCategory,
+                        sort = s.sortMode,
+                        quality = s.qualityFilter,
+                        sourceId = s.selectedCatalogSourceId,
+                        categoryId = s.selectedCategoryId.takeIf { it.isNotBlank() },
+                        folderPath = s.catalogFolderPath,
+                        page = nextPage,
+                    )
+                }
+                mutableState.update { cur ->
+                    val mergedItems = (cur.catalogItems + res.items).distinctBy { it.id }
+                    val mergedFolders = (cur.catalogFolders + res.folders).distinctBy { it.path }
+                    cur.copy(
+                        catalogItems = mergedItems,
+                        catalogFolders = mergedFolders,
+                        catalogPage = nextPage,
+                        catalogHasMore = res.hasMore && res.items.isNotEmpty(),
+                        catalogLoadingMore = false,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                mutableState.update { it.copy(catalogLoadingMore = false) }
+                showToast(error.message ?: "加载更多失败")
             }
         }
     }
 
     fun refreshFavorites() {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.favorites() } }
+            runCatching { withContext(Dispatchers.IO) { engine.favorites() } }
                 .onSuccess { items ->
                     mutableState.update {
                         it.copy(
@@ -385,7 +485,6 @@ class DualTrackViewModel(
                         )
                     }
                 }
-                .onFailure { handleUnauthorized(it) }
         }
     }
 
@@ -394,7 +493,7 @@ class DualTrackViewModel(
         viewModelScope.launch {
             try {
                 if (currentlyFav) {
-                    withContext(Dispatchers.IO) { api.deleteFavorite(item.id) }
+                    withContext(Dispatchers.IO) { engine.deleteFavorite(item.id) }
                     mutableState.update { state ->
                         state.copy(
                             favorites = state.favorites.filterNot { it.itemId == item.id },
@@ -403,7 +502,7 @@ class DualTrackViewModel(
                     }
                     showToast("已取消收藏")
                 } else {
-                    val saved = withContext(Dispatchers.IO) { api.putFavorite(item) }
+                    val saved = withContext(Dispatchers.IO) { engine.putFavorite(item) }
                     mutableState.update { state ->
                         val updated = listOf(saved) + state.favorites.filterNot { it.itemId == item.id }
                         state.copy(
@@ -414,18 +513,15 @@ class DualTrackViewModel(
                     showToast("已加入收藏")
                 }
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    showToast(error.message ?: "收藏操作失败")
-                }
+                showToast(error.message ?: "收藏操作失败")
             }
         }
     }
 
     fun refreshHistory() {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.history() } }
+            runCatching { withContext(Dispatchers.IO) { engine.history() } }
                 .onSuccess { items -> mutableState.update { it.copy(history = items) } }
-                .onFailure { handleUnauthorized(it) }
         }
     }
 
@@ -440,22 +536,20 @@ class DualTrackViewModel(
 
     fun deleteHistoryItem(itemId: String) {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.deleteHistoryItem(itemId) } }
+            runCatching { withContext(Dispatchers.IO) { engine.deleteHistoryItem(itemId) } }
                 .onSuccess {
                     mutableState.update { s -> s.copy(history = s.history.filterNot { it.itemId == itemId }) }
                 }
-                .onFailure { handleUnauthorized(it) }
         }
     }
 
     fun clearAllHistory() {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.clearAllHistory() } }
+            runCatching { withContext(Dispatchers.IO) { engine.clearAllHistory() } }
                 .onSuccess {
                     mutableState.update { it.copy(history = emptyList()) }
                     showToast("已清空观看历史")
                 }
-                .onFailure { handleUnauthorized(it) }
         }
     }
 
@@ -505,7 +599,7 @@ class DualTrackViewModel(
     private suspend fun performSearch(query: String, filter: V1SourceFilter) {
         mutableState.update { it.copy(searchLoading = true, searchError = null) }
         try {
-            val res = withContext(Dispatchers.IO) { api.search(query, filter) }
+            val res = withContext(Dispatchers.IO) { engine.search(query, filter) }
             val recent = preferences.rememberDualTrackSearch(query)
             mutableState.update {
                 it.copy(
@@ -519,13 +613,11 @@ class DualTrackViewModel(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            if (!handleUnauthorized(error)) {
-                mutableState.update {
-                    it.copy(
-                        searchLoading = false,
-                        searchError = error.message ?: "搜索失败",
-                    )
-                }
+            mutableState.update {
+                it.copy(
+                    searchLoading = false,
+                    searchError = error.message ?: "搜索失败",
+                )
             }
         }
     }
@@ -543,7 +635,9 @@ class DualTrackViewModel(
         }
         detailJob = viewModelScope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) { api.detail(item.id) }
+                val detail = withContext(Dispatchers.IO) {
+                    engine.detail(item.id, fallbackItem = item)
+                }
                 val historyRec = mutableState.value.history.firstOrNull { it.itemId == item.id }
                 val routeId = resolvePreferredRouteId(
                     routes = detail.routes,
@@ -569,13 +663,11 @@ class DualTrackViewModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    mutableState.update {
-                        it.copy(
-                            detailLoading = false,
-                            detailError = error.message ?: "详情加载失败",
-                        )
-                    }
+                mutableState.update {
+                    it.copy(
+                        detailLoading = false,
+                        detailError = error.message ?: "详情加载失败",
+                    )
                 }
             }
         }
@@ -635,7 +727,7 @@ class DualTrackViewModel(
                 selectedRouteId = targetRouteId,
                 playerEpisode = episode.coerceAtLeast(1),
                 playerState = if (isManualSwitch) V1PlayerMachineState.SOURCE_SWITCHING else V1PlayerMachineState.PREPARING,
-                playerStatusText = if (isManualSwitch) "正在切换至新线路并保留进度..." else "正在解析播放地址...",
+                playerStatusText = if (isManualSwitch) "正在切换至新线路并保留进度..." else "正在本地直连解析播放地址...",
                 fatalErrorCode = "",
                 drawerMode = null,
             )
@@ -660,18 +752,17 @@ class DualTrackViewModel(
         playJob = viewModelScope.launch {
             try {
                 val info = withContext(Dispatchers.IO) {
-                    api.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
+                    engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
                 }
                 if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
 
-                val resolvedUrl = api.resolvePlaybackUrl(info.mediaUrl)
                 val mediaKey = "${detail.item.id}:$routeId:$episode".hashCode().toLong()
                     .let { if (it == 0L) 1L else kotlin.math.abs(it) }
                 val epLabel = if (detail.item.episodesCount > 1) " 第${episode}集" else ""
                 val started = playback.playStream(
                     mediaKey = mediaKey,
                     title = "${detail.item.title}$epLabel",
-                    url = resolvedUrl,
+                    url = info.mediaUrl,
                     isHls = info.isHls,
                     resumePositionMs = resumePositionMs,
                     headers = info.playbackHeaders,
@@ -690,12 +781,10 @@ class DualTrackViewModel(
                 throw error
             } catch (error: Throwable) {
                 if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
-                if (!handleUnauthorized(error)) {
-                    triggerAutomaticFallback(
-                        errorReason = error.message ?: "PLAY_INFO_FAILED",
-                        failedRouteId = routeId,
-                    )
-                }
+                triggerAutomaticFallback(
+                    errorReason = error.message ?: "PLAY_INFO_FAILED",
+                    failedRouteId = routeId,
+                )
             }
         }
     }
@@ -708,7 +797,7 @@ class DualTrackViewModel(
         if (failedRoute != null) {
             activeAttemptedRoutes.add(failedRoute.routeId)
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching { api.reportSourceFailure(failedRoute.sourceId) }
+                runCatching { engine.reportSourceFailure(failedRoute.sourceId) }
             }
         }
 
@@ -777,9 +866,10 @@ class DualTrackViewModel(
                     fatalErrorCode = "",
                 )
             }
-            runCatching { withContext(Dispatchers.IO) { api.pingAllSources() } }
-            val refreshed = runCatching { withContext(Dispatchers.IO) { api.detail(detail.item.id) } }
-                .getOrDefault(detail)
+            runCatching { withContext(Dispatchers.IO) { engine.pingAllSources() } }
+            val refreshed = runCatching {
+                withContext(Dispatchers.IO) { engine.detail(detail.item.id, fallbackItem = detail.item) }
+            }.getOrDefault(detail)
             activeAttemptedRoutes.clear()
             val bestRouteId = resolvePreferredRouteId(refreshed.routes, stateNow.selectedRouteId)
             mutableState.update { it.copy(detail = refreshed, selectedRouteId = bestRouteId) }
@@ -827,9 +917,24 @@ class DualTrackViewModel(
     }
 
     fun closePlayer() {
+        val closingState = mutableState.value
+        val closingPosMs = playback.snapshot.value.positionMs.coerceAtLeast(0L)
         playJob?.cancel()
         fallbackUndoJob?.cancel()
         syncCurrentPlaybackHistory(force = true)
+        if (closingState.playerOpen && !closingState.selectedRouteId.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    engine.reportEmbyPlayback(
+                        routeId = closingState.selectedRouteId,
+                        episode = closingState.playerEpisode,
+                        positionMs = closingPosMs,
+                        isPaused = true,
+                        stopped = true,
+                    )
+                }
+            }
+        }
         playback.stop()
         mutableState.update {
             it.copy(
@@ -862,9 +967,12 @@ class DualTrackViewModel(
             .firstOrNull { it.routeId == stateNow.selectedRouteId }
             ?.episodes?.size?.coerceAtLeast(detail.item.episodesCount)
             ?: detail.item.episodesCount
+        val activeRoute = detail.routes.firstOrNull { it.routeId == stateNow.selectedRouteId }
+        val isEmbyRoute = activeRoute?.isEmbyTrack == true
+        val snapshotPaused = !snap.isPlaying
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                api.saveHistory(
+                engine.saveHistory(
                     item = detail.item,
                     episode = stateNow.playerEpisode,
                     episodesCount = epCount,
@@ -878,16 +986,26 @@ class DualTrackViewModel(
                     s.copy(history = updated)
                 }
             }
+            if (isEmbyRoute && stateNow.playerOpen) {
+                runCatching {
+                    engine.reportEmbyPlayback(
+                        routeId = stateNow.selectedRouteId,
+                        episode = stateNow.playerEpisode,
+                        positionMs = snap.positionMs.coerceAtLeast(0L),
+                        isPaused = snapshotPaused,
+                        stopped = false,
+                    )
+                }
+            }
         }
     }
 
-    // ===== Sources management =====
+    // ===== Sources management (Pure Local) =====
 
     fun refreshSources() {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.sources() } }
+            runCatching { withContext(Dispatchers.IO) { engine.sources() } }
                 .onSuccess { list -> mutableState.update { it.copy(sources = list) } }
-                .onFailure { handleUnauthorized(it) }
         }
     }
 
@@ -895,14 +1013,12 @@ class DualTrackViewModel(
         viewModelScope.launch {
             mutableState.update { it.copy(pingingAllSources = true) }
             try {
-                val updated = withContext(Dispatchers.IO) { api.pingAllSources() }
+                val updated = withContext(Dispatchers.IO) { engine.pingAllSources() }
                 mutableState.update { it.copy(sources = updated, pingingAllSources = false) }
                 showToast("全源测速完成")
             } catch (error: Throwable) {
                 mutableState.update { it.copy(pingingAllSources = false) }
-                if (!handleUnauthorized(error)) {
-                    showToast(error.message ?: "测速失败")
-                }
+                showToast(error.message ?: "测速失败")
             }
         }
     }
@@ -930,18 +1046,30 @@ class DualTrackViewModel(
         baseUrl: String,
         rootPath: String,
         token: String,
-        anonymous: Boolean,
+        username: String = "",
+        password: String = "",
+        anonymous: Boolean = true,
+        scheme: String = "http",
+        host: String = "",
+        portText: String = "",
     ) {
         viewModelScope.launch {
             mutableState.update { it.copy(preflighting = true, preflightResult = null) }
             try {
-                val body = JSONObject()
-                    .put("provider", provider)
-                    .put("baseUrl", baseUrl.trim())
-                    .put("rootPath", rootPath.trim().ifBlank { "/" })
-                    .put("token", token.trim())
-                    .put("anonymous", anonymous)
-                val res = withContext(Dispatchers.IO) { api.preflightSource(body) }
+                val res = withContext(Dispatchers.IO) {
+                    engine.preflightSource(
+                        provider = provider,
+                        baseUrl = baseUrl,
+                        rootPath = rootPath,
+                        token = token,
+                        username = username,
+                        password = password,
+                        anonymous = anonymous,
+                        scheme = scheme,
+                        host = host,
+                        portText = portText,
+                    )
+                }
                 mutableState.update { it.copy(preflighting = false, preflightResult = res) }
             } catch (error: Throwable) {
                 mutableState.update {
@@ -962,28 +1090,37 @@ class DualTrackViewModel(
         rootPath: String,
         quality: String,
         token: String,
-        anonymous: Boolean,
-        enabled: Boolean,
+        username: String = "",
+        password: String = "",
+        anonymous: Boolean = true,
+        enabled: Boolean = true,
+        scheme: String = "http",
+        host: String = "",
+        portText: String = "",
     ) {
         viewModelScope.launch {
             mutableState.update { it.copy(savingSource = true) }
             try {
-                val cleanRoot = rootPath.trim().ifBlank { "/" }
-                val payload = JSONObject()
-                    .put("name", name.trim())
-                    .put("provider", provider)
-                    .put("baseUrl", baseUrl.trim())
-                    .put("rootPath", cleanRoot)
-                    .put("rootPaths", listOf(cleanRoot))
-                    .put("section", if (provider == "html") "drama" else "movie")
-                    .put("anonymous", anonymous)
-                    .put("token", token.trim())
-                    .put("quality", quality.trim().ifBlank { "自动" })
-                    .put("enabled", enabled)
-                withContext(Dispatchers.IO) {
-                    if (sourceId == null) api.createSource(payload) else api.updateSource(sourceId, payload)
+                val parsedPort = portText.trim().toIntOrNull()
+                val list = withContext(Dispatchers.IO) {
+                    engine.createOrUpdateSource(
+                        sourceId = sourceId,
+                        name = name,
+                        provider = provider,
+                        baseUrl = baseUrl,
+                        rootPath = rootPath,
+                        quality = quality,
+                        token = token,
+                        username = username,
+                        password = password,
+                        anonymous = anonymous,
+                        enabled = enabled,
+                        scheme = scheme,
+                        host = host,
+                        port = parsedPort,
+                    )
+                    engine.sources()
                 }
-                val list = withContext(Dispatchers.IO) { api.sources() }
                 mutableState.update {
                     it.copy(
                         sources = list,
@@ -996,50 +1133,70 @@ class DualTrackViewModel(
                 loadExplore()
             } catch (error: Throwable) {
                 mutableState.update { it.copy(savingSource = false) }
-                if (!handleUnauthorized(error)) {
-                    showToast(error.message ?: "保存片源失败")
-                }
+                showToast(error.message ?: "保存片源失败")
             }
         }
     }
 
     fun toggleSourceEnabled(source: V1MediaSource, enabled: Boolean) {
-        saveSource(
-            sourceId = source.id,
-            name = source.name,
-            provider = source.provider,
-            baseUrl = source.baseUrl,
-            rootPath = source.rootPath,
-            quality = source.quality,
-            token = "",
-            anonymous = source.anonymous,
-            enabled = enabled,
-        )
-    }
-
-    fun deleteSource(sourceId: String) {
+        if (source.id in mutableState.value.busySourceIds) return
         viewModelScope.launch {
+            mutableState.update { it.copy(busySourceIds = it.busySourceIds + source.id) }
             try {
-                withContext(Dispatchers.IO) { api.deleteSource(sourceId) }
-                val list = withContext(Dispatchers.IO) { api.sources() }
-                mutableState.update { it.copy(sources = list) }
-                showToast("片源已删除")
+                val updated = withContext(Dispatchers.IO) {
+                    engine.setSourceEnabled(source.id, enabled)
+                }
+                mutableState.update { state ->
+                    val resetSelected = !updated.enabled && state.selectedCatalogSourceId == source.id
+                    if (resetSelected) preferences.dualTrackSelectedSourceId = null
+                    state.copy(
+                        sources = state.sources.map { item -> if (item.id == updated.id) updated else item },
+                        busySourceIds = state.busySourceIds - source.id,
+                        selectedCatalogSourceId = if (resetSelected) null else state.selectedCatalogSourceId,
+                    )
+                }
+                showToast(if (updated.enabled) "已启用「${source.name}」" else "已停用「${source.name}」")
                 loadExplore()
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    showToast(error.message ?: "删除失败")
-                }
+                mutableState.update { it.copy(busySourceIds = it.busySourceIds - source.id) }
+                showToast(error.message ?: "更新片源状态失败")
             }
         }
     }
 
-    fun importSourcesJson(rawJson: String) {
+    fun deleteSource(sourceId: String) {
+        if (sourceId in mutableState.value.busySourceIds) return
+        viewModelScope.launch {
+            mutableState.update { it.copy(busySourceIds = it.busySourceIds + sourceId) }
+            try {
+                val list = withContext(Dispatchers.IO) {
+                    engine.deleteSource(sourceId)
+                    engine.sources()
+                }
+                mutableState.update {
+                    val resetSelected = it.selectedCatalogSourceId == sourceId
+                    if (resetSelected) preferences.dualTrackSelectedSourceId = null
+                    it.copy(
+                        sources = list,
+                        busySourceIds = it.busySourceIds - sourceId,
+                        selectedCatalogSourceId = if (resetSelected) null else it.selectedCatalogSourceId,
+                        catalogFolderPath = if (resetSelected) null else it.catalogFolderPath,
+                    )
+                }
+                showToast("片源已删除")
+                loadExplore()
+            } catch (error: Throwable) {
+                mutableState.update { it.copy(busySourceIds = it.busySourceIds - sourceId) }
+                showToast(error.message ?: "删除失败")
+            }
+        }
+    }
+
+    fun importSourcesJson(rawInput: String) {
         viewModelScope.launch {
             mutableState.update { it.copy(savingSource = true) }
             try {
-                val parsed = JSONObject(rawJson.trim())
-                val (count, _) = withContext(Dispatchers.IO) { api.importSourcesJson(parsed) }
-                val list = withContext(Dispatchers.IO) { api.sources() }
+                val (count, list) = withContext(Dispatchers.IO) { engine.importSources(rawInput) }
                 mutableState.update {
                     it.copy(
                         sources = list,
@@ -1051,24 +1208,54 @@ class DualTrackViewModel(
                 loadExplore()
             } catch (error: Throwable) {
                 mutableState.update { it.copy(savingSource = false) }
-                if (!handleUnauthorized(error)) {
-                    showToast(error.message ?: "导入失败，请检查 JSON 格式")
-                }
+                showToast(error.message ?: "导入失败，请检查配置格式或链接")
             }
         }
     }
 
+    fun restoreBundledSources() {
+        viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { engine.restoreBundledTvBoxSources() }
+                mutableState.update { it.copy(sources = list) }
+                showToast("已恢复内置默认 TVBox 片源")
+                loadExplore()
+            } catch (error: Throwable) {
+                showToast(error.message ?: "恢复默认源失败")
+            }
+        }
+    }
+
+    fun exportSourceJson(source: V1MediaSource): String = engine.exportSourceJson(source)
+
     @OptIn(ExperimentalCoilApi::class)
     fun clearLocalCaches() {
         viewModelScope.launch(Dispatchers.IO) {
+            engine.clearCaches()
             playback.clearDiskCache()
             runCatching { imageLoader.memoryCache?.clear() }
             runCatching { imageLoader.diskCache?.clear() }
         }
-        showToast("已清除本地视频与封面缓存")
+        showToast("已清除本地索引、视频与封面缓存")
     }
 
-    // ===== In-app updater (shared with MainViewModel / WorkManager) =====
+    // ===== Remote APK Updater (only retained server interaction) =====
+
+    private fun fetchAppUpdateFromServer(): AppUpdateInfo {
+        injectedUpdateFetcher?.let { return it() }
+        val url = "${MediaApi.BASE_URL.trimEnd('/')}/api/app/update"
+        val req = Request.Builder().url(url).get().build()
+        updateHttpClient.newCall(req).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = runCatching { JSONObject(body).optString("detail") }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                throw ApiException(response.code, detail ?: "HTTP ${response.code}")
+            }
+            return AppUpdateInfo.fromJson(JSONObject(body))
+        }
+    }
 
     fun checkForAppUpdate() {
         appUpdateJob?.cancel()
@@ -1083,7 +1270,7 @@ class DualTrackViewModel(
         }
         appUpdateJob = viewModelScope.launch {
             try {
-                val info = withContext(Dispatchers.IO) { api.appUpdate() }
+                val info = withContext(Dispatchers.IO) { fetchAppUpdateFromServer() }
                 if (!isUpdateAvailable(BuildConfig.VERSION_CODE, info.versionCode)) {
                     mutableState.update {
                         it.copy(
@@ -1128,15 +1315,13 @@ class DualTrackViewModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    mutableState.update {
-                        it.copy(
-                            appUpdate = it.appUpdate.copy(
-                                phase = AppUpdatePhase.ERROR,
-                                message = appUpdateErrorMessage(error),
-                            ),
-                        )
-                    }
+                mutableState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            phase = AppUpdatePhase.ERROR,
+                            message = appUpdateErrorMessage(error),
+                        ),
+                    )
                 }
             }
         }
@@ -1191,15 +1376,13 @@ class DualTrackViewModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (!handleUnauthorized(error)) {
-                    mutableState.update {
-                        it.copy(
-                            appUpdate = it.appUpdate.copy(
-                                phase = AppUpdatePhase.ERROR,
-                                message = appUpdateErrorMessage(error),
-                            ),
-                        )
-                    }
+                mutableState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            phase = AppUpdatePhase.ERROR,
+                            message = appUpdateErrorMessage(error),
+                        ),
+                    )
                 }
             }
         }
@@ -1299,26 +1482,10 @@ class DualTrackViewModel(
     }
 
     private fun appUpdateErrorMessage(error: Throwable): String = when ((error as? ApiException)?.statusCode) {
-        404 -> "服务器尚未发布可安装版本"
-        409 -> "服务器版本已变化，请重新检查"
+        404 -> "更新服务器尚未发布可安装版本"
+        409 -> "更新版本已变化，请重新检查"
         422 -> "安装包完整性校验失败，请重新下载"
-        else -> error.message ?: "无法检查或下载应用更新"
-    }
-
-    private fun handleUnauthorized(error: Throwable): Boolean {
-        val code = (error as? ApiException)?.statusCode
-        if (code == 401) {
-            playback.stop()
-            mutableState.update {
-                it.copy(
-                    authState = AuthenticationState.SIGNED_OUT,
-                    authError = "登录已过期，请重新登录",
-                    playerOpen = false,
-                )
-            }
-            return true
-        }
-        return false
+        else -> (error as? IOException)?.message ?: error.message ?: "无法检查或下载应用更新"
     }
 
     fun showToast(message: String) {
