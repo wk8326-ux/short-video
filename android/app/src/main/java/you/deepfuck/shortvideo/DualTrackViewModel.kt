@@ -445,9 +445,10 @@ class DualTrackViewModel internal constructor(
         if (s.selectedCatalogSourceId != null && effectiveSourceId == null) {
             preferences.dualTrackSelectedSourceId = null
         }
-        val isDefaultHomeView = s.selectedCategory == "全部" &&
+        val isRootOverview = s.selectedCategory == "全部" &&
             s.selectedCategoryId.isBlank() &&
-            s.catalogFolderPath.isNullOrBlank() &&
+            s.catalogFolderPath.isNullOrBlank()
+        val isDefaultHomeView = isRootOverview &&
             s.sortMode == V1SortMode.HOT &&
             s.qualityFilter == V1QualityFilter.ALL
         val snapshotKey = effectiveSourceId ?: "__all__"
@@ -462,7 +463,7 @@ class DualTrackViewModel internal constructor(
                     selectedCatalogSourceId = effectiveSourceId,
                     categoryItems = cachedHome?.categoryItems ?: it.categoryItems,
                     categories = cachedHome?.categories ?: it.categories,
-                    heroItems = cachedHome?.hero ?: it.heroItems,
+                    heroItems = if (!isRootOverview) emptyList() else (cachedHome?.hero ?: it.heroItems),
                     catalogItems = cachedHome?.items ?: it.catalogItems,
                     catalogLoading = true,
                     catalogLoadingMore = false,

@@ -377,9 +377,16 @@ internal fun CatalogScreen(
             }
         }
 
+        var userPullRefreshing by remember { mutableStateOf(false) }
+        LaunchedEffect(loading) {
+            if (!loading) userPullRefreshing = false
+        }
         PullToRefreshBox(
-            isRefreshing = loading && items.isNotEmpty(),
-            onRefresh = onRefresh,
+            isRefreshing = userPullRefreshing,
+            onRefresh = {
+                userPullRefreshing = true
+                onRefresh()
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyVerticalGrid(
