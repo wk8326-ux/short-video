@@ -597,7 +597,7 @@ class LocalDualTrackEngine(
 
         val items = aggregated.map { it.item }.take(limit)
         val hero = if (page == 1 && effectiveViewId == null) {
-            items.filter { it.backdropUrl.isNotBlank() || it.posterUrl.isNotBlank() }.take(5).ifEmpty { items.take(5) }
+            pickRandomHeroItems(items)
         } else {
             emptyList()
         }
@@ -660,7 +660,7 @@ class LocalDualTrackEngine(
             preserveOrderOnHot = true,
         )
         val hero = if (page == 1 && effectiveCatId == null) {
-            filtered.filter { it.posterUrl.isNotBlank() }.take(5).ifEmpty { filtered.take(5) }
+            pickRandomHeroItems(filtered)
         } else {
             emptyList()
         }
@@ -718,7 +718,7 @@ class LocalDualTrackEngine(
         )
         val isRootOverview = page == 1 && matchedCatPath == null && folderPath.isNullOrBlank()
         val hero = if (isRootOverview) {
-            filtered.filter { it.posterUrl.isNotBlank() }.take(5).ifEmpty { filtered.take(5) }
+            pickRandomHeroItems(filtered)
         } else {
             emptyList()
         }
@@ -928,7 +928,7 @@ class LocalDualTrackEngine(
             preserveOrderOnHot = false,
         )
         val hero = if (page == 1 && targetCatName == null) {
-            filtered.filter { it.posterUrl.isNotBlank() }.take(5).ifEmpty { filtered.take(5) }
+            pickRandomHeroItems(filtered)
         } else {
             emptyList()
         }
@@ -1137,6 +1137,9 @@ class LocalDualTrackEngine(
         var people: List<V1PersonItem> = emptyList()
         var genres: List<String> = emptyList()
         var tags: List<String> = emptyList()
+        var studios: List<V1StudioItem> = emptyList()
+        var logoUrl = record.item.logoUrl
+        var similarItems: List<V1MediaItem> = emptyList()
         var mediaSpecs: List<String> = emptyList()
         var officialRating = ""
         var embyResumeEpisode: Int? = null
@@ -1161,6 +1164,12 @@ class LocalDualTrackEngine(
                             val bindings = embyDetail.episodeTargetsByRoute.mapValues { (_, epMap) ->
                                 EmbyRouteBinding(src.id, epMap)
                             }
+                            val simRecords = if (embyDetail.similarItems.isNotEmpty()) {
+                                aggregateCandidates(embyDetail.similarItems.map { SourceCandidate.Emby(src, it) })
+                            } else {
+                                emptyList()
+                            }
+                            simRecords.forEach { aggregatedRecords[it.item.id] = it }
                             ResolvedCandidateRoutes(
                                 routes = embyDetail.routes,
                                 director = embyDetail.director.ifBlank { candidate.director },
@@ -1169,6 +1178,9 @@ class LocalDualTrackEngine(
                                 people = embyDetail.people,
                                 genres = embyDetail.genres,
                                 tags = embyDetail.tags,
+                                studios = embyDetail.studios,
+                                logoUrl = embyDetail.logoUrl.ifBlank { candidate.logoUrl },
+                                similarItems = simRecords.map { it.item },
                                 mediaSpecs = embyDetail.mediaSpecs,
                                 officialRating = embyDetail.officialRating,
                                 embyResumeEpisode = embyDetail.resumeEpisode,
@@ -1276,6 +1288,9 @@ class LocalDualTrackEngine(
                     if (people.isEmpty() && res.people.isNotEmpty()) people = res.people
                     if (genres.isEmpty() && res.genres.isNotEmpty()) genres = res.genres
                     if (tags.isEmpty() && res.tags.isNotEmpty()) tags = res.tags
+                    if (studios.isEmpty() && res.studios.isNotEmpty()) studios = res.studios
+                    if (logoUrl.isBlank() && res.logoUrl.isNotBlank()) logoUrl = res.logoUrl
+                    if (similarItems.isEmpty() && res.similarItems.isNotEmpty()) similarItems = res.similarItems
                     if (mediaSpecs.isEmpty() && res.mediaSpecs.isNotEmpty()) mediaSpecs = res.mediaSpecs
                     if (officialRating.isBlank() && res.officialRating.isNotBlank()) officialRating = res.officialRating
                     if (embyResumeEpisode == null && res.embyResumeEpisode != null) {
@@ -1316,6 +1331,9 @@ class LocalDualTrackEngine(
             people = people,
             genres = genres,
             tags = tags,
+            studios = studios,
+            logoUrl = logoUrl,
+            similarItems = similarItems,
             mediaSpecs = mediaSpecs,
             officialRating = officialRating,
             embyResumeEpisode = embyResumeEpisode,
@@ -1334,6 +1352,8 @@ class LocalDualTrackEngine(
         personName: String? = null,
         genre: String? = null,
         tag: String? = null,
+        studioId: String? = null,
+        studioName: String? = null,
         preferredSourceId: String? = null,
     ): List<V1MediaItem> {
         val enabledEmby = store.listEmbySources().filter { it.enabled }
@@ -1350,6 +1370,8 @@ class LocalDualTrackEngine(
                     personId = personId,
                     genre = genre,
                     tag = tag,
+                    studioId = studioId,
+                    studio = studioName,
                     limit = 48,
                 )
             }.getOrDefault(emptyList())
@@ -1364,6 +1386,7 @@ class LocalDualTrackEngine(
             return records.map { it.item }
         }
         val fallbackQuery = personName?.takeIf { it.isNotBlank() }
+            ?: studioName?.takeIf { it.isNotBlank() }
             ?: genre?.takeIf { it.isNotBlank() }
             ?: tag?.takeIf { it.isNotBlank() }
             ?: return emptyList()
@@ -1750,6 +1773,7 @@ class LocalDualTrackEngine(
             }.distinctBy { "${it.provider}:${it.label}" }
             val poster = sorted.firstNotNullOfOrNull { it.posterUrl.takeIf(String::isNotBlank) }.orEmpty()
             val backdrop = sorted.firstNotNullOfOrNull { it.backdropUrl.takeIf(String::isNotBlank) } ?: poster
+            val logo = sorted.firstNotNullOfOrNull { it.logoUrl.takeIf(String::isNotBlank) }.orEmpty()
             val quality = sorted.firstNotNullOfOrNull { it.qualityTag.takeIf(String::isNotBlank) } ?: "1080P"
             val eps = sorted.maxOf { it.episodesCount }.coerceAtLeast(1)
             val year = sorted.firstOrNull { it.year > 1900 }?.year ?: 2024
@@ -1773,6 +1797,7 @@ class LocalDualTrackEngine(
                 tags = tags,
                 posterUrl = poster,
                 backdropUrl = backdrop,
+                logoUrl = logo,
                 sourceBadges = badges,
                 routesCount = sorted.size,
             )
@@ -1928,6 +1953,7 @@ class LocalDualTrackEngine(
         open val duration: Int = 5400
         open val tags: List<String> = emptyList()
         open val backdropUrl: String = ""
+        open val logoUrl: String = ""
         open val synopsis: String = ""
         open val director: String = ""
         open val cast: String = ""
@@ -1948,6 +1974,7 @@ class LocalDualTrackEngine(
             override val tags: List<String> get() = media.tags
             override val posterUrl: String get() = media.posterUrl
             override val backdropUrl: String get() = media.backdropUrl
+            override val logoUrl: String get() = media.logoUrl
             override val synopsis: String get() = media.synopsis
             override val director: String get() = media.director
             override val cast: String get() = media.cast
@@ -2022,6 +2049,9 @@ class LocalDualTrackEngine(
         val people: List<V1PersonItem> = emptyList(),
         val genres: List<String> = emptyList(),
         val tags: List<String> = emptyList(),
+        val studios: List<V1StudioItem> = emptyList(),
+        val logoUrl: String = "",
+        val similarItems: List<V1MediaItem> = emptyList(),
         val mediaSpecs: List<String> = emptyList(),
         val officialRating: String = "",
         val embyResumeEpisode: Int? = null,
@@ -2031,6 +2061,16 @@ class LocalDualTrackEngine(
         val routeBindings: Map<String, TvBoxRouteBinding> = emptyMap(),
         val embyBindings: Map<String, EmbyRouteBinding> = emptyMap(),
     )
+
+    private fun pickRandomHeroItems(items: List<V1MediaItem>, count: Int = 6): List<V1MediaItem> {
+        if (items.isEmpty()) return emptyList()
+        val withBackdrop = items.filter { it.backdropUrl.isNotBlank() && it.backdropUrl != it.posterUrl }
+        val pool = when {
+            withBackdrop.size >= count -> withBackdrop.take(24)
+            else -> items.filter { it.backdropUrl.isNotBlank() || it.posterUrl.isNotBlank() }.take(24)
+        }.ifEmpty { items.take(24) }
+        return pool.shuffled().take(count)
+    }
 
     companion object {
         private const val CIRCUIT_FAIL_THRESHOLD = 3

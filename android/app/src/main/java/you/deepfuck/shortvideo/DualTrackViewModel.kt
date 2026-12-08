@@ -63,6 +63,7 @@ import you.deepfuck.shortvideo.media.PlaybackEngineProvider
 import you.deepfuck.shortvideo.update.AppUpdateWork
 import you.deepfuck.shortvideo.update.isUpdateAvailable
 import you.deepfuck.shortvideo.update.sha256Matches
+import you.deepfuck.shortvideo.data.V1StudioItem
 
 enum class V1PrewarmStage {
     IDLE,
@@ -901,6 +902,42 @@ class DualTrackViewModel internal constructor(
             } catch (error: Throwable) {
                 mutableState.update {
                     it.copy(facetLoading = false, facetError = error.message ?: "加载演员作品失败")
+                }
+            }
+        }
+    }
+
+    fun openFacetByStudio(studio: V1StudioItem) {
+        val cleanName = studio.name.trim()
+        if (cleanName.isEmpty()) return
+        val preferredEmbySourceId = mutableState.value.detail?.routes
+            ?.firstOrNull { it.isEmbyTrack }
+            ?.sourceId
+        facetJob?.cancel()
+        mutableState.update {
+            it.copy(
+                facetOpen = true,
+                facetTitle = "工作室 · $cleanName",
+                facetItems = emptyList(),
+                facetLoading = true,
+                facetError = null,
+            )
+        }
+        facetJob = viewModelScope.launch {
+            try {
+                val items = withContext(Dispatchers.IO) {
+                    engine.discoverByFacet(
+                        studioId = studio.id.takeIf { it.isNotBlank() },
+                        studioName = cleanName,
+                        preferredSourceId = preferredEmbySourceId,
+                    )
+                }
+                mutableState.update { it.copy(facetItems = items, facetLoading = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                mutableState.update {
+                    it.copy(facetLoading = false, facetError = error.message ?: "加载工作室作品失败")
                 }
             }
         }

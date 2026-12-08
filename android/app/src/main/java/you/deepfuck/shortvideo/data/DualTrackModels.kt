@@ -117,6 +117,7 @@ data class V1MediaItem(
     val tags: List<String> = emptyList(),
     val posterUrl: String = "",
     val backdropUrl: String = "",
+    val logoUrl: String = "",
     val palette: List<String> = DEFAULT_PALETTE,
     val sourceBadges: List<V1SourceBadge> = emptyList(),
     val routesCount: Int = 1,
@@ -136,6 +137,7 @@ data class V1MediaItem(
         .put("tags", JSONArray(tags))
         .put("poster_url", posterUrl)
         .put("backdrop_url", backdropUrl)
+        .put("logo_url", logoUrl)
         .put("palette", JSONArray(palette))
         .put("source_badges", JSONArray().apply { sourceBadges.forEach { put(it.toJson()) } })
         .put("routes_count", routesCount)
@@ -160,6 +162,7 @@ data class V1MediaItem(
                 tags = obj.optJSONArray("tags").toStringList(),
                 posterUrl = obj.optString("poster_url", obj.optString("posterUrl", "")),
                 backdropUrl = obj.optString("backdrop_url", obj.optString("backdropUrl", "")),
+                logoUrl = obj.optString("logo_url", obj.optString("logoUrl", "")),
                 palette = if (rawPalette.size >= 3) rawPalette.take(3) else DEFAULT_PALETTE,
                 sourceBadges = obj.optJSONArray("source_badges").toObjectList(V1SourceBadge::fromJson),
                 routesCount = obj.optInt("routes_count", obj.optInt("routesCount", 1)).coerceAtLeast(1),
@@ -238,6 +241,11 @@ data class V1PersonItem(
     val avatarUrl: String = "",
 )
 
+data class V1StudioItem(
+    val id: String = "",
+    val name: String,
+)
+
 data class V1ExternalSubtitle(
     val url: String,
     val label: String,
@@ -254,6 +262,9 @@ data class V1MediaDetail(
     val people: List<V1PersonItem> = emptyList(),
     val genres: List<String> = emptyList(),
     val tags: List<String> = emptyList(),
+    val studios: List<V1StudioItem> = emptyList(),
+    val logoUrl: String = "",
+    val similarItems: List<V1MediaItem> = emptyList(),
     val mediaSpecs: List<String> = emptyList(),
     val officialRating: String = "",
     val embyResumeEpisode: Int? = null,

@@ -327,6 +327,8 @@ internal fun DualTrackApp(
                             prewarmStage = state.prewarmStage,
                             onOpenTag = viewModel::openFacetByTag,
                             onOpenPerson = viewModel::openFacetByPerson,
+                            onOpenStudio = viewModel::openFacetByStudio,
+                            onOpenSimilar = { viewModel.openDetail(it) },
                         )
                     }
                 }

@@ -113,6 +113,11 @@ import you.deepfuck.shortvideo.data.V1MediaRoute
 import you.deepfuck.shortvideo.data.V1PlayInfo
 import you.deepfuck.shortvideo.data.V1PlayerMachineState
 import you.deepfuck.shortvideo.media.PlayerSnapshot
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
 
 private val SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -156,6 +161,14 @@ internal fun DualTrackPlayerScreen(
     var osdVisible by remember { mutableStateOf(true) }
     var osdInteractionSeq by remember { mutableIntStateOf(0) }
     var locked by remember { mutableStateOf(false) }
+    var lockFeedbackHold by remember { mutableStateOf(false) }
+
+    LaunchedEffect(lockFeedbackHold) {
+        if (lockFeedbackHold) {
+            delay(1200L)
+            lockFeedbackHold = false
+        }
+    }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var brightness by remember(window) { mutableFloatStateOf(currentWindowBrightness(window)) }
     var longPressSpeedActive by remember { mutableStateOf(false) }
@@ -636,18 +649,18 @@ internal fun DualTrackPlayerScreen(
                         }
                     }
 
-                    // Left-Center Screen Lock Button (same position as Unlock button for closed-loop UX)
+                    // Left-Center Screen Lock Button (borderless dark translucent pill + tactile bounce)
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .padding(start = 18.dp)
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.56f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                            .clickable {
+                            .background(Color.Black.copy(alpha = 0.44f))
+                            .bounceClickable(pressedScale = 0.88f, haptic = true) {
                                 locked = true
                                 osdVisible = false
+                                lockFeedbackHold = true
                             },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -790,18 +803,35 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Screen Lock Unlock Button
-            if (locked && osdVisible) {
+            // Screen Lock Unlock Button (holds briefly on lock for clear visual confirmation)
+            AnimatedVisibility(
+                visible = locked && (osdVisible || lockFeedbackHold),
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(260)),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 18.dp),
+            ) {
+                val lockPopScale by animateFloatAsState(
+                    targetValue = if (lockFeedbackHold) 1.08f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "lock_pop",
+                )
                 Box(
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 18.dp)
                         .size(44.dp)
+                        .graphicsLayer {
+                            scaleX = lockPopScale
+                            scaleY = lockPopScale
+                        }
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                        .clickable {
+                        .background(Color.Black.copy(alpha = 0.50f))
+                        .bounceClickable(pressedScale = 0.88f, haptic = true) {
                             locked = false
+                            lockFeedbackHold = false
                             bumpOsd()
                         },
                     contentAlignment = Alignment.Center,

@@ -67,6 +67,11 @@ import you.deepfuck.shortvideo.data.V1MediaDetail
 import you.deepfuck.shortvideo.data.V1PersonItem
 import you.deepfuck.shortvideo.data.V1MediaRoute
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.outlined.Movie
+import you.deepfuck.shortvideo.data.V1MediaItem
+import you.deepfuck.shortvideo.data.V1StudioItem
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -87,6 +92,8 @@ internal fun DetailScreen(
     prewarmStage: V1PrewarmStage = V1PrewarmStage.IDLE,
     onOpenTag: (label: String, isGenre: Boolean) -> Unit = { _, _ -> },
     onOpenPerson: (V1PersonItem) -> Unit = {},
+    onOpenStudio: (V1StudioItem) -> Unit = {},
+    onOpenSimilar: (V1MediaItem) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
     var reverseOrder by remember(detail?.item?.id) { mutableStateOf(false) }
@@ -183,10 +190,27 @@ internal fun DetailScreen(
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)),
+                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f)),
                                     ),
                                 ),
                         )
+                        val bannerLogoUrl = detail.logoUrl.ifBlank { item.logoUrl }
+                        var detailLogoFailed by remember(item.id, bannerLogoUrl) { mutableStateOf(false) }
+                        if (bannerLogoUrl.isNotBlank() && !detailLogoFailed) {
+                            AsyncImage(
+                                model = resolveImageUrl(bannerLogoUrl, 480),
+                                imageLoader = imageLoader,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.BottomStart,
+                                onError = { detailLogoFailed = true },
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(12.dp)
+                                    .heightIn(max = 52.dp)
+                                    .widthIn(max = 220.dp),
+                            )
+                        }
                         if (loading) {
                             CircularProgressIndicator(
                                 modifier = Modifier
@@ -428,15 +452,15 @@ internal fun DetailScreen(
                     }
                 }
 
-                // Clickable Genre & Tag Pills (Emby Genres + Tags)
+                // Clickable Genre, Tag & Studio Pills (Emby Genres + Tags/TagItems + Studios)
                 val genrePairs = detail.genres.map { it to true }
                 val tagPairs = detail.tags.filterNot { t -> detail.genres.any { it.equals(t, ignoreCase = true) } }.map { it to false }
                 val clickableChips = (genrePairs + tagPairs).distinctBy { it.first.lowercase(Locale.ROOT) }
-                if (clickableChips.isNotEmpty()) {
+                if (clickableChips.isNotEmpty() || detail.studios.isNotEmpty()) {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "类型与标签",
+                                text = if (detail.studios.isNotEmpty()) "类型、标签与工作室" else "类型与标签",
                                 color = colors.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -446,13 +470,38 @@ internal fun DetailScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
+                                detail.studios.forEach { studio ->
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.accentSoft)
+                                            .border(1.dp, colors.accentBorder, RoundedCornerShape(999.dp))
+                                            .bounceClickable(pressedScale = 0.94f) { onOpenStudio(studio) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Movie,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = studio.name,
+                                            color = colors.accent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
                                 clickableChips.forEach { (chipLabel, isGenre) ->
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(colors.bgCard)
                                             .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
-                                            .clickable { onOpenTag(chipLabel, isGenre) }
+                                            .bounceClickable(pressedScale = 0.94f) { onOpenTag(chipLabel, isGenre) }
                                             .padding(horizontal = 11.dp, vertical = 5.dp),
                                     ) {
                                         Text(
@@ -493,8 +542,7 @@ internal fun DetailScreen(
                                             modifier = Modifier
                                                 .size(56.dp)
                                                 .clip(CircleShape)
-                                                .background(colors.bgCard)
-                                                .border(1.dp, colors.borderSubtle, CircleShape),
+                                                .background(colors.bgCard),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             if (person.avatarUrl.isNotBlank()) {
@@ -719,6 +767,32 @@ internal fun DetailScreen(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Similar Media Horizontal Strip (Emby /Items/{id}/Similar)
+                if (detail.similarItems.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "更多类似影片",
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                items(detail.similarItems, key = { "sim_${it.id}" }) { simItem ->
+                                    Box(modifier = Modifier.width(108.dp)) {
+                                        PosterCard(
+                                            item = simItem,
+                                            imageLoader = imageLoader,
+                                            resolveImageUrl = resolveImageUrl,
+                                            onClick = { onOpenSimilar(simItem) },
+                                        )
                                     }
                                 }
                             }

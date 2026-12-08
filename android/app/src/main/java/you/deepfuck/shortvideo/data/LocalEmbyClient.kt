@@ -42,6 +42,7 @@ data class EmbyMediaCandidate(
     val tags: List<String>,
     val posterUrl: String,
     val backdropUrl: String,
+    val logoUrl: String = "",
     val synopsis: String,
     val director: String,
     val cast: String,
@@ -72,6 +73,9 @@ data class EmbyResolvedDetail(
     val people: List<V1PersonItem> = emptyList(),
     val genres: List<String> = emptyList(),
     val tags: List<String> = emptyList(),
+    val studios: List<V1StudioItem> = emptyList(),
+    val logoUrl: String = "",
+    val similarItems: List<EmbyMediaCandidate> = emptyList(),
     val mediaSpecs: List<String> = emptyList(),
     val officialRating: String = "",
     val resumeEpisode: Int? = null,
@@ -220,7 +224,7 @@ class LocalEmbyClient(
             add("SortOrder=$sortOrder")
             add("Fields=${encodeUrl(ITEM_FIELDS)}")
             add("ImageTypeLimit=1")
-            add("EnableImageTypes=Primary,Backdrop,Thumb")
+            add("EnableImageTypes=Primary,Backdrop,Thumb,Logo")
             if (quality == V1QualityFilter.UHD_4K) add("Is4K=true")
         }.joinToString("&")
 
@@ -256,7 +260,7 @@ class LocalEmbyClient(
             "Limit=48",
             "Fields=${encodeUrl(ITEM_FIELDS)}",
             "ImageTypeLimit=1",
-            "EnableImageTypes=Primary,Backdrop,Thumb",
+            "EnableImageTypes=Primary,Backdrop,Thumb,Logo",
         ).joinToString("&")
 
         val payload = executeWithSession(source) { session ->
@@ -278,6 +282,8 @@ class LocalEmbyClient(
         personId: String? = null,
         genre: String? = null,
         tag: String? = null,
+        studioId: String? = null,
+        studio: String? = null,
         limit: Int = 48,
     ): List<EmbyMediaCandidate> {
         val params = mutableListOf(
@@ -288,14 +294,46 @@ class LocalEmbyClient(
             "Limit=${limit.coerceIn(1, 60)}",
             "Fields=${encodeUrl(ITEM_FIELDS)}",
             "ImageTypeLimit=1",
-            "EnableImageTypes=Primary,Backdrop,Thumb",
+            "EnableImageTypes=Primary,Backdrop,Thumb,Logo",
         )
         personId?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "PersonIds=${encodeUrl(it)}" }
         genre?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "Genres=${encodeUrl(it)}" }
         tag?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "Tags=${encodeUrl(it)}" }
+        val cleanStudioId = studioId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanStudioName = studio?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanStudioId != null) {
+            params += "StudioIds=${encodeUrl(cleanStudioId)}"
+        } else if (cleanStudioName != null) {
+            params += "Studios=${encodeUrl(cleanStudioName)}"
+        }
 
         val payload = executeWithSession(source) { session ->
             "/Users/${session.userId}/Items?${params.joinToString("&")}"
+        }
+        val arr = payload.optJSONArray("Items") ?: return emptyList()
+        val activeSession = currentSession(source)
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { obj ->
+                    add(parseItemCandidate(source, activeSession, obj, null))
+                }
+            }
+        }
+    }
+
+    fun fetchSimilarItems(
+        source: LocalEmbySource,
+        embyItemId: String,
+        limit: Int = 12,
+    ): List<EmbyMediaCandidate> {
+        val params = listOf(
+            "Limit=${limit.coerceIn(1, 24)}",
+            "Fields=${encodeUrl(ITEM_FIELDS)}",
+            "ImageTypeLimit=1",
+            "EnableImageTypes=Primary,Backdrop,Thumb,Logo",
+        ).joinToString("&")
+        val payload = executeWithSession(source) { session ->
+            "/Items/${encodeUrl(embyItemId)}/Similar?UserId=${session.userId}&$params"
         }
         val arr = payload.optJSONArray("Items") ?: return emptyList()
         val activeSession = currentSession(source)
@@ -327,21 +365,45 @@ class LocalEmbyClient(
         val (director, cast) = extractPeople(itemObj.optJSONArray("People"))
         val peopleItems = extractPeopleItems(itemObj.optJSONArray("People"), base, prefix)
         val detailGenres = buildList {
-            val arr = itemObj.optJSONArray("Genres")
-            if (arr != null) {
+            itemObj.optJSONArray("Genres")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
             }
-        }.distinct()
+            itemObj.optJSONArray("GenreItems")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.optString("Name")?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }.distinctBy { it.lowercase(Locale.ROOT) }
         val detailTags = buildList {
-            val arr = itemObj.optJSONArray("Tags")
-            if (arr != null) {
+            itemObj.optJSONArray("Tags")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
             }
-        }.distinct()
+            itemObj.optJSONArray("TagItems")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.optString("Name")?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }.distinctBy { it.lowercase(Locale.ROOT) }
+        val detailStudios = buildList {
+            itemObj.optJSONArray("Studios")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val sName = obj.optString("Name", "").trim()
+                    if (sName.isNotEmpty()) {
+                        add(V1StudioItem(id = obj.optString("Id", "").trim(), name = sName))
+                    }
+                }
+            }
+        }.distinctBy { it.name.lowercase(Locale.ROOT) }
+        val detailLogoTag = itemObj.optJSONObject("ImageTags")?.optString("Logo")?.takeIf { it.isNotBlank() }
+        val detailLogoUrl = detailLogoTag?.let {
+            "$base$prefix/Items/${encodeUrl(embyItemId)}/Images/Logo?maxWidth=480&quality=90&tag=${encodeUrl(it)}"
+        }.orEmpty()
+        val similarItems = runCatching { fetchSimilarItems(source, embyItemId, limit = 12) }.getOrDefault(emptyList())
         var mediaSpecs = extractMediaSpecs(
             itemObj.optJSONArray("MediaSources")?.optJSONObject(0),
             ticksToSeconds(itemObj.optLong("RunTimeTicks", 0L)),
@@ -582,6 +644,9 @@ class LocalEmbyClient(
             people = peopleItems,
             genres = detailGenres,
             tags = detailTags,
+            studios = detailStudios,
+            logoUrl = detailLogoUrl,
+            similarItems = similarItems,
             mediaSpecs = mediaSpecs,
             officialRating = officialRating,
             resumeEpisode = resumeEpisode,
@@ -995,6 +1060,10 @@ class LocalEmbyClient(
             thumbTag != null -> "$base$prefix/Items/${encodeUrl(embyId)}/Images/Thumb?maxWidth=1280&quality=88&tag=${encodeUrl(thumbTag)}"
             else -> posterUrl
         }
+        val logoTag = imageTags?.optString("Logo")?.takeIf { it.isNotBlank() }
+        val logoUrl = logoTag?.let {
+            "$base$prefix/Items/${encodeUrl(embyId)}/Images/Logo?maxWidth=480&quality=90&tag=${encodeUrl(it)}"
+        }.orEmpty()
 
         return EmbyMediaCandidate(
             sourceId = source.id,
@@ -1012,6 +1081,7 @@ class LocalEmbyClient(
             tags = genres,
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
+            logoUrl = logoUrl,
             synopsis = synopsis,
             director = director,
             cast = cast,
@@ -1243,7 +1313,7 @@ class LocalEmbyClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val ITEM_FIELDS =
             "PrimaryImageAspectRatio,Overview,ProductionYear,PremiereDate,CommunityRating,OfficialRating," +
-                "Genres,Tags,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle,UserData"
+                "Genres,GenreItems,Tags,TagItems,Studios,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle,UserData"
         private val NON_VIDEO_COLLECTION_TYPES = setOf("music", "books", "photos", "playlists", "livetv")
 
         fun parseEndpointInput(rawScheme: String, rawHost: String, rawPort: String): ParsedEmbyEndpoint {

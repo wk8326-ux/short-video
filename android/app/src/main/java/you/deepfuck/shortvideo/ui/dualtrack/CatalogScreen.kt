@@ -93,6 +93,16 @@ import you.deepfuck.shortvideo.data.V1MediaItem
 import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1QualityFilter
 import you.deepfuck.shortvideo.data.V1SortMode
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -380,14 +390,29 @@ internal fun CatalogScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-            if (heroItems.isNotEmpty()) {
-                item(span = { GridItemSpan(3) }) {
-                    HeroBannerCarousel(
-                        heroItems = heroItems,
-                        imageLoader = imageLoader,
-                        resolveImageUrl = resolveImageUrl,
-                        onOpenDetail = onOpenDetail,
-                    )
+            // Plan B: Hero Banner stays on top and smoothly collapses/expands when switching categories
+            item(key = "home_hero_slot", span = { GridItemSpan(3) }) {
+                var cachedHeroItems by remember { mutableStateOf(heroItems) }
+                if (heroItems.isNotEmpty()) {
+                    cachedHeroItems = heroItems
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = heroItems.isNotEmpty(),
+                    enter = expandVertically(
+                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                    ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                    exit = shrinkVertically(
+                        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+                    ) + fadeOut(animationSpec = tween(durationMillis = 170)),
+                ) {
+                    if (cachedHeroItems.isNotEmpty()) {
+                        HeroBannerCarousel(
+                            heroItems = cachedHeroItems,
+                            imageLoader = imageLoader,
+                            resolveImageUrl = resolveImageUrl,
+                            onOpenDetail = onOpenDetail,
+                        )
+                    }
                 }
             }
 
@@ -812,12 +837,15 @@ private fun HeroBannerCarousel(
     val initialPage = if (count > 1) (Int.MAX_VALUE / 2) - ((Int.MAX_VALUE / 2) % count) else 0
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { loopCount })
 
-    LaunchedEffect(count, pagerState.isScrollInProgress) {
-        if (count <= 1 || pagerState.isScrollInProgress) return@LaunchedEffect
+    LaunchedEffect(count, heroItems.firstOrNull()?.id) {
+        if (count <= 1) return@LaunchedEffect
         while (true) {
             delay(4500L)
             if (!pagerState.isScrollInProgress) {
-                pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                pagerState.animateScrollToPage(
+                    page = pagerState.currentPage + 1,
+                    animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+                )
             }
         }
     }
@@ -891,14 +919,29 @@ private fun HeroBannerCarousel(
                             )
                         }
                     }
-                    Text(
-                        text = item.title,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    var logoFailed by remember(item.id, item.logoUrl) { mutableStateOf(false) }
+                    if (item.logoUrl.isNotBlank() && !logoFailed) {
+                        AsyncImage(
+                            model = resolveImageUrl(item.logoUrl, 480),
+                            imageLoader = imageLoader,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.CenterStart,
+                            onError = { logoFailed = true },
+                            modifier = Modifier
+                                .heightIn(max = 42.dp)
+                                .widthIn(max = 210.dp),
+                        )
+                    } else {
+                        Text(
+                            text = item.title,
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -911,10 +954,15 @@ private fun HeroBannerCarousel(
             ) {
                 repeat(count) { idx ->
                     val selected = idx == activeIndex
+                    val dotWidth by animateDpAsState(
+                        targetValue = if (selected) 18.dp else 6.dp,
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                        label = "hero_dot",
+                    )
                     Box(
                         modifier = Modifier
                             .padding(horizontal = 3.dp)
-                            .width(if (selected) 16.dp else 6.dp)
+                            .width(dotWidth)
                             .height(5.dp)
                             .clip(CircleShape)
                             .background(if (selected) colors.accent else colors.textTertiary.copy(alpha = 0.45f)),
