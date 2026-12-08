@@ -186,7 +186,7 @@ internal fun SearchScreen(
                     )
                 }
             }
-        } else if (loading) {
+        } else if (loading && results.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -221,6 +221,30 @@ internal fun SearchScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
+                if (loading) {
+                    item(span = { GridItemSpan(3) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.accentSoft)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                color = colors.accent,
+                                strokeWidth = 1.8.dp,
+                            )
+                            Text(
+                                text = "已返回 ${results.size} 条结果，正在继续搜索其余片源...",
+                                color = colors.accent,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
                 if (failedSources > 0) {
                     item(span = { GridItemSpan(3) }) {
                         Box(

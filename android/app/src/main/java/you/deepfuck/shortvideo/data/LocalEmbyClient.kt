@@ -70,6 +70,8 @@ data class EmbyResolvedDetail(
     val cast: String,
     val synopsis: String,
     val people: List<V1PersonItem> = emptyList(),
+    val genres: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val mediaSpecs: List<String> = emptyList(),
     val officialRating: String = "",
     val resumeEpisode: Int? = null,
@@ -271,6 +273,41 @@ class LocalEmbyClient(
         }
     }
 
+    fun queryByFacet(
+        source: LocalEmbySource,
+        personId: String? = null,
+        genre: String? = null,
+        tag: String? = null,
+        limit: Int = 48,
+    ): List<EmbyMediaCandidate> {
+        val params = mutableListOf(
+            "Recursive=true",
+            "IncludeItemTypes=Movie,Series",
+            "SortBy=CommunityRating,DateCreated",
+            "SortOrder=Descending",
+            "Limit=${limit.coerceIn(1, 60)}",
+            "Fields=${encodeUrl(ITEM_FIELDS)}",
+            "ImageTypeLimit=1",
+            "EnableImageTypes=Primary,Backdrop,Thumb",
+        )
+        personId?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "PersonIds=${encodeUrl(it)}" }
+        genre?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "Genres=${encodeUrl(it)}" }
+        tag?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "Tags=${encodeUrl(it)}" }
+
+        val payload = executeWithSession(source) { session ->
+            "/Users/${session.userId}/Items?${params.joinToString("&")}"
+        }
+        val arr = payload.optJSONArray("Items") ?: return emptyList()
+        val activeSession = currentSession(source)
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { obj ->
+                    add(parseItemCandidate(source, activeSession, obj, null))
+                }
+            }
+        }
+    }
+
     fun fetchDetailRoutes(
         source: LocalEmbySource,
         embyItemId: String,
@@ -289,6 +326,22 @@ class LocalEmbyClient(
         val officialRating = itemObj.optString("OfficialRating", "").trim()
         val (director, cast) = extractPeople(itemObj.optJSONArray("People"))
         val peopleItems = extractPeopleItems(itemObj.optJSONArray("People"), base, prefix)
+        val detailGenres = buildList {
+            val arr = itemObj.optJSONArray("Genres")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }.distinct()
+        val detailTags = buildList {
+            val arr = itemObj.optJSONArray("Tags")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }.distinct()
         var mediaSpecs = extractMediaSpecs(
             itemObj.optJSONArray("MediaSources")?.optJSONObject(0),
             ticksToSeconds(itemObj.optLong("RunTimeTicks", 0L)),
@@ -527,6 +580,8 @@ class LocalEmbyClient(
             cast = cast,
             synopsis = synopsis,
             people = peopleItems,
+            genres = detailGenres,
+            tags = detailTags,
             mediaSpecs = mediaSpecs,
             officialRating = officialRating,
             resumeEpisode = resumeEpisode,
@@ -1188,7 +1243,7 @@ class LocalEmbyClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val ITEM_FIELDS =
             "PrimaryImageAspectRatio,Overview,ProductionYear,PremiereDate,CommunityRating,OfficialRating," +
-                "Genres,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle,UserData"
+                "Genres,Tags,ProductionLocations,People,MediaSources,ChildCount,RecursiveItemCount,RunTimeTicks,OriginalTitle,UserData"
         private val NON_VIDEO_COLLECTION_TYPES = setOf("music", "books", "photos", "playlists", "livetv")
 
         fun parseEndpointInput(rawScheme: String, rawHost: String, rawPort: String): ParsedEmbyEndpoint {

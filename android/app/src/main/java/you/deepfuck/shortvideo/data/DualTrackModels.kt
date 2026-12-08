@@ -252,6 +252,8 @@ data class V1MediaDetail(
     val synopsis: String = "暂无剧情简介。",
     val routes: List<V1MediaRoute> = emptyList(),
     val people: List<V1PersonItem> = emptyList(),
+    val genres: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val mediaSpecs: List<String> = emptyList(),
     val officialRating: String = "",
     val embyResumeEpisode: Int? = null,

@@ -1135,6 +1135,8 @@ class LocalDualTrackEngine(
         var cast = ""
         var synopsis = ""
         var people: List<V1PersonItem> = emptyList()
+        var genres: List<String> = emptyList()
+        var tags: List<String> = emptyList()
         var mediaSpecs: List<String> = emptyList()
         var officialRating = ""
         var embyResumeEpisode: Int? = null
@@ -1165,6 +1167,8 @@ class LocalDualTrackEngine(
                                 cast = embyDetail.cast.ifBlank { candidate.cast },
                                 synopsis = embyDetail.synopsis.ifBlank { candidate.synopsis },
                                 people = embyDetail.people,
+                                genres = embyDetail.genres,
+                                tags = embyDetail.tags,
                                 mediaSpecs = embyDetail.mediaSpecs,
                                 officialRating = embyDetail.officialRating,
                                 embyResumeEpisode = embyDetail.resumeEpisode,
@@ -1270,6 +1274,8 @@ class LocalDualTrackEngine(
                     if (director.isBlank() && res.director.isNotBlank()) director = res.director
                     if (cast.isBlank() && res.cast.isNotBlank()) cast = res.cast
                     if (people.isEmpty() && res.people.isNotEmpty()) people = res.people
+                    if (genres.isEmpty() && res.genres.isNotEmpty()) genres = res.genres
+                    if (tags.isEmpty() && res.tags.isNotEmpty()) tags = res.tags
                     if (mediaSpecs.isEmpty() && res.mediaSpecs.isNotEmpty()) mediaSpecs = res.mediaSpecs
                     if (officialRating.isBlank() && res.officialRating.isNotBlank()) officialRating = res.officialRating
                     if (embyResumeEpisode == null && res.embyResumeEpisode != null) {
@@ -1308,6 +1314,8 @@ class LocalDualTrackEngine(
             synopsis = synopsis.ifBlank { "暂无剧情简介。" },
             routes = sortedRoutes,
             people = people,
+            genres = genres,
+            tags = tags,
             mediaSpecs = mediaSpecs,
             officialRating = officialRating,
             embyResumeEpisode = embyResumeEpisode,
@@ -1319,6 +1327,47 @@ class LocalDualTrackEngine(
             detailCache[fallbackItem.id] = resolvedDetail
         }
         return resolvedDetail
+    }
+
+    fun discoverByFacet(
+        personId: String? = null,
+        personName: String? = null,
+        genre: String? = null,
+        tag: String? = null,
+        preferredSourceId: String? = null,
+    ): List<V1MediaItem> {
+        val enabledEmby = store.listEmbySources().filter { it.enabled }
+        val orderedEmby = if (!preferredSourceId.isNullOrBlank()) {
+            enabledEmby.sortedByDescending { it.id == preferredSourceId }
+        } else {
+            enabledEmby
+        }
+        val candidates = mutableListOf<SourceCandidate>()
+        for (src in orderedEmby) {
+            val found = runCatching {
+                embyClient.queryByFacet(
+                    source = src,
+                    personId = personId,
+                    genre = genre,
+                    tag = tag,
+                    limit = 48,
+                )
+            }.getOrDefault(emptyList())
+            found.forEach { media ->
+                candidates += SourceCandidate.Emby(src, media)
+            }
+            if (candidates.isNotEmpty() && src.id == preferredSourceId) break
+        }
+        if (candidates.isNotEmpty()) {
+            val records = aggregateCandidates(candidates)
+            records.forEach { aggregatedRecords[it.item.id] = it }
+            return records.map { it.item }
+        }
+        val fallbackQuery = personName?.takeIf { it.isNotBlank() }
+            ?: genre?.takeIf { it.isNotBlank() }
+            ?: tag?.takeIf { it.isNotBlank() }
+            ?: return emptyList()
+        return search(fallbackQuery, V1SourceFilter.ALL).items
     }
 
     private val tvBoxRouteBindings = BoundedTtlCache<String, TvBoxRouteBinding>(maxEntries = 240, ttlMs = 30L * 60_000L, clockMs = nowMs)
@@ -1971,6 +2020,8 @@ class LocalDualTrackEngine(
         val cast: String,
         val synopsis: String,
         val people: List<V1PersonItem> = emptyList(),
+        val genres: List<String> = emptyList(),
+        val tags: List<String> = emptyList(),
         val mediaSpecs: List<String> = emptyList(),
         val officialRating: String = "",
         val embyResumeEpisode: Int? = null,

@@ -44,6 +44,7 @@ import you.deepfuck.shortvideo.data.V1DrawerMode
 import you.deepfuck.shortvideo.data.V1FavoriteRecord
 import you.deepfuck.shortvideo.data.V1MainTab
 import you.deepfuck.shortvideo.data.V1MediaDetail
+import you.deepfuck.shortvideo.data.V1PersonItem
 import you.deepfuck.shortvideo.data.V1MediaItem
 import you.deepfuck.shortvideo.data.V1MediaRoute
 import you.deepfuck.shortvideo.data.V1MediaSource
@@ -120,6 +121,11 @@ data class DualTrackUiState(
     val detail: V1MediaDetail? = null,
     val selectedRouteId: String? = null,
     val prewarmStage: V1PrewarmStage = V1PrewarmStage.IDLE,
+    val facetOpen: Boolean = false,
+    val facetTitle: String = "",
+    val facetItems: List<V1MediaItem> = emptyList(),
+    val facetLoading: Boolean = false,
+    val facetError: String? = null,
     val playerOpen: Boolean = false,
     val playerState: V1PlayerMachineState = V1PlayerMachineState.PREPARING,
     val playerStatusText: String = "正在解析站点线路...",
@@ -198,6 +204,7 @@ class DualTrackViewModel internal constructor(
     private var loadMoreJob: Job? = null
     private var searchJob: Job? = null
     private var detailJob: Job? = null
+    private var facetJob: Job? = null
     private var prewarmKey: String? = null
     private var prewarmDeferred: Deferred<V1PlayInfo?>? = null
     private var prewarmStreamJob: Job? = null
@@ -747,6 +754,83 @@ class DualTrackViewModel internal constructor(
     fun retryDetail() {
         val currentItem = mutableState.value.detail?.item ?: return
         openDetail(currentItem)
+    }
+
+    fun openFacetByTag(label: String, isGenre: Boolean) {
+        val clean = label.trim()
+        if (clean.isEmpty()) return
+        val preferredEmbySourceId = mutableState.value.detail?.routes
+            ?.firstOrNull { it.isEmbyTrack }
+            ?.sourceId
+        facetJob?.cancel()
+        mutableState.update {
+            it.copy(
+                facetOpen = true,
+                facetTitle = if (isGenre) "类型 · $clean" else "标签 · $clean",
+                facetItems = emptyList(),
+                facetLoading = true,
+                facetError = null,
+            )
+        }
+        facetJob = viewModelScope.launch {
+            try {
+                val items = withContext(Dispatchers.IO) {
+                    engine.discoverByFacet(
+                        genre = if (isGenre) clean else null,
+                        tag = if (!isGenre) clean else null,
+                        preferredSourceId = preferredEmbySourceId,
+                    )
+                }
+                mutableState.update { it.copy(facetItems = items, facetLoading = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                mutableState.update {
+                    it.copy(facetLoading = false, facetError = error.message ?: "加载关联影片失败")
+                }
+            }
+        }
+    }
+
+    fun openFacetByPerson(person: V1PersonItem) {
+        val cleanName = person.name.trim()
+        if (cleanName.isEmpty()) return
+        val preferredEmbySourceId = mutableState.value.detail?.routes
+            ?.firstOrNull { it.isEmbyTrack }
+            ?.sourceId
+        facetJob?.cancel()
+        mutableState.update {
+            it.copy(
+                facetOpen = true,
+                facetTitle = "演职员 · $cleanName",
+                facetItems = emptyList(),
+                facetLoading = true,
+                facetError = null,
+            )
+        }
+        facetJob = viewModelScope.launch {
+            try {
+                val items = withContext(Dispatchers.IO) {
+                    engine.discoverByFacet(
+                        personId = person.id.takeIf { it.isNotBlank() },
+                        personName = cleanName,
+                        preferredSourceId = preferredEmbySourceId,
+                    )
+                }
+                mutableState.update { it.copy(facetItems = items, facetLoading = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                mutableState.update {
+                    it.copy(facetLoading = false, facetError = error.message ?: "加载演员作品失败")
+                }
+            }
+        }
+    }
+
+    fun closeFacet() {
+        facetJob?.cancel()
+        mutableState.update { it.copy(facetOpen = false, facetLoading = false) }
     }
 
     fun closeDetail() {

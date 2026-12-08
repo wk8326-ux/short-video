@@ -212,7 +212,7 @@ internal fun PosterCard(
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = item.qualityTag.replace("4K ", "").take(6),
+                        text = item.qualityTag.trim().take(10),
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,

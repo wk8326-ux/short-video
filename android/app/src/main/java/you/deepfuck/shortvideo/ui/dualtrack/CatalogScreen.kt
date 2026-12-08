@@ -45,16 +45,23 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.res.painterResource
+import you.deepfuck.shortvideo.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -82,7 +89,7 @@ import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1QualityFilter
 import you.deepfuck.shortvideo.data.V1SortMode
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun CatalogScreen(
     sources: List<V1MediaSource>,
@@ -119,8 +126,8 @@ internal fun CatalogScreen(
         selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
     }
     var sourceMenuExpanded by remember { mutableStateOf(false) }
-    var sortMenuExpanded by remember { mutableStateOf(false) }
-    var categoryJumpOpen by remember { mutableStateOf(false) }
+    var channelMenuExpanded by remember { mutableStateOf(false) }
+    var filterSheetOpen by remember { mutableStateOf(false) }
 
     val uniqueCategories = remember(categoryItems) {
         categoryItems.distinctBy { "${it.id}:${it.name}" }
@@ -152,37 +159,29 @@ internal fun CatalogScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Header with compact Source Switcher + Refresh & History icon buttons
+        // Minimalist Top Header: Left Brand Logo (Source Dropdown) + Right 4-Square Icon (Channel Dropdown)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Box {
-                Row(
+                Box(
                     modifier = Modifier
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { sourceMenuExpanded = true }
-                        .padding(vertical = 6.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .clickable { sourceMenuExpanded = true },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = activeSource?.name ?: "全部聚合",
-                        color = colors.textPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        imageVector = Icons.Outlined.KeyboardArrowDown,
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_brand_logo),
                         contentDescription = "切换片源",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp)),
                     )
                 }
 
@@ -193,16 +192,11 @@ internal fun CatalogScreen(
                 ) {
                     DropdownMenuItem(
                         text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "全部聚合",
-                                    color = if (activeSource == null) colors.accent else colors.textPrimary,
-                                    fontWeight = if (activeSource == null) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            }
+                            Text(
+                                text = "全部聚合",
+                                color = if (activeSource == null) colors.accent else colors.textPrimary,
+                                fontWeight = if (activeSource == null) FontWeight.SemiBold else FontWeight.Normal,
+                            )
                         },
                         trailingIcon = if (activeSource == null) {
                             {
@@ -237,6 +231,7 @@ internal fun CatalogScreen(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     Box(
                                         modifier = Modifier
@@ -287,88 +282,53 @@ internal fun CatalogScreen(
                 }
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onRefresh) {
+            Box {
+                val channelActive = selectedCategory != "全部" && selectedCategory.isNotBlank()
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable { channelMenuExpanded = true },
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = "刷新片库",
-                        tint = colors.textSecondary,
+                        imageVector = Icons.Outlined.GridView,
+                        contentDescription = "切换源内栏目",
+                        tint = if (channelActive) colors.accent else colors.textSecondary,
                         modifier = Modifier.size(20.dp),
                     )
-                }
-                IconButton(onClick = onOpenHistory) {
-                    Icon(
-                        imageVector = Icons.Outlined.History,
-                        contentDescription = "观看历史",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                Box {
-                    val filterOrSortActive = sortMode != V1SortMode.HOT || qualityFilter == V1QualityFilter.UHD_4K
-                    IconButton(onClick = { sortMenuExpanded = true }) {
-                        Icon(
-                            imageVector = Icons.Outlined.SwapVert,
-                            contentDescription = "排序与画质筛选",
-                            tint = if (filterOrSortActive) colors.accent else colors.textSecondary,
-                            modifier = Modifier.size(20.dp),
+                    if (channelActive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 6.dp, end = 6.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
                         )
                     }
-                    DropdownMenu(
-                        expanded = sortMenuExpanded,
-                        onDismissRequest = { sortMenuExpanded = false },
-                        modifier = Modifier.background(colors.bgCard),
-                    ) {
-                        V1SortMode.entries.forEach { mode ->
-                            val selected = sortMode == mode
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = mode.label,
-                                        color = if (selected) colors.accent else colors.textPrimary,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                },
-                                trailingIcon = if (selected) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Check,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                onClick = {
-                                    sortMenuExpanded = false
-                                    onSelectSort(mode)
-                                },
-                            )
-                        }
-                        HorizontalDivider(color = colors.borderSubtle)
-                        val uhdOnly = qualityFilter == V1QualityFilter.UHD_4K
+                }
+
+                DropdownMenu(
+                    expanded = channelMenuExpanded,
+                    onDismissRequest = { channelMenuExpanded = false },
+                    modifier = Modifier
+                        .background(colors.bgCard)
+                        .heightIn(max = 360.dp),
+                ) {
+                    uniqueCategories.forEach { category ->
+                        val active = category.id == selectedCategoryId && category.name == selectedCategory
                         DropdownMenuItem(
                             text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.HighQuality,
-                                        contentDescription = null,
-                                        tint = if (uhdOnly) colors.accent else colors.textSecondary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = "仅看 4K",
-                                        color = if (uhdOnly) colors.accent else colors.textPrimary,
-                                        fontWeight = if (uhdOnly) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                }
+                                Text(
+                                    text = category.name,
+                                    color = if (active) colors.accent else colors.textPrimary,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             },
-                            trailingIcon = if (uhdOnly) {
+                            trailingIcon = if (active) {
                                 {
                                     Icon(
                                         imageVector = Icons.Outlined.Check,
@@ -381,8 +341,8 @@ internal fun CatalogScreen(
                                 null
                             },
                             onClick = {
-                                sortMenuExpanded = false
-                                onToggleQuality()
+                                channelMenuExpanded = false
+                                onSelectCategory(category)
                             },
                         )
                     }
@@ -390,14 +350,19 @@ internal fun CatalogScreen(
             }
         }
 
-        LazyVerticalGrid(
-            state = gridState,
-            columns = GridCells.Fixed(3),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        PullToRefreshBox(
+            isRefreshing = loading && items.isNotEmpty(),
+            onRefresh = onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
             if (heroItems.isNotEmpty()) {
                 item(span = { GridItemSpan(3) }) {
                     HeroBannerCarousel(
@@ -409,60 +374,104 @@ internal fun CatalogScreen(
                 }
             }
 
-            // Dynamic Category Row + Quick Category Jump Entry
+            // Borderless Category Tabs + Feathered Fade Edge + Unified Filter Trigger
             item(span = { GridItemSpan(3) }) {
+                val filterActive = sortMode != V1SortMode.HOT || qualityFilter == V1QualityFilter.UHD_4K
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    LazyRow(
-                        state = categoryRowState,
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp),
                     ) {
-                        items(
-                            uniqueCategories,
-                            key = { "${it.id}:${it.name}" },
-                        ) { category ->
-                            val active = category.id == selectedCategoryId && category.name == selectedCategory
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (active) colors.accent else colors.bgPanel)
-                                    .border(
-                                        1.dp,
-                                        if (active) colors.accent else colors.borderSubtle,
-                                        RoundedCornerShape(999.dp),
+                        LazyRow(
+                            state = categoryRowState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(end = 32.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            items(
+                                uniqueCategories,
+                                key = { "${it.id}:${it.name}" },
+                            ) { category ->
+                                val active = category.id == selectedCategoryId && category.name == selectedCategory
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { onSelectCategory(category) }
+                                        .padding(horizontal = 2.dp, vertical = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = category.name,
+                                        color = if (active) colors.textPrimary else colors.textSecondary,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
                                     )
-                                    .clickable { onSelectCategory(category) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = category.name,
-                                    color = if (active) colors.textOnAccent else colors.textSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(16.dp)
+                                            .height(2.5.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (active) colors.accent else Color.Transparent),
+                                    )
+                                }
                             }
                         }
-                    }
-
-                    if (uniqueCategories.size > 1) {
+                        // Smooth feathered fade edge leading into Filter button
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.bgPanel)
-                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
-                                .clickable { categoryJumpOpen = true },
-                            contentAlignment = Alignment.Center,
+                                .align(Alignment.CenterEnd)
+                                .width(34.dp)
+                                .fillMaxHeight()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            Color.Transparent,
+                                            colors.bgBase.copy(alpha = 0.72f),
+                                            colors.bgBase,
+                                        ),
+                                    ),
+                                ),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { filterSheetOpen = true }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.GridView,
-                                contentDescription = "全部栏目跳转",
-                                tint = colors.textSecondary,
-                                modifier = Modifier.size(17.dp),
+                                imageVector = Icons.Outlined.Tune,
+                                contentDescription = "筛选",
+                                tint = if (filterActive) colors.accent else colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "筛选",
+                                color = if (filterActive) colors.accent else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        if (filterActive) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accent),
                             )
                         }
                     }
@@ -632,66 +641,120 @@ internal fun CatalogScreen(
                     }
                 }
             }
+            }
         }
     }
 
-    if (categoryJumpOpen) {
-        AlertDialog(
-            onDismissRequest = { categoryJumpOpen = false },
+    if (filterSheetOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { filterSheetOpen = false },
+            sheetState = sheetState,
             containerColor = colors.bgCard,
-            title = {
-                Text(
-                    text = "全部栏目 (${uniqueCategories.size})",
-                    color = colors.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                    Text(
+                        text = "排序与画质筛选",
+                        color = colors.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "重置",
+                        color = colors.accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                if (sortMode != V1SortMode.HOT) onSelectSort(V1SortMode.HOT)
+                                if (qualityFilter == V1QualityFilter.UHD_4K) onToggleQuality()
+                                filterSheetOpen = false
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("排序方式", color = colors.textSecondary, fontSize = 12.sp)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        uniqueCategories.forEach { category ->
-                            val active = category.id == selectedCategoryId && category.name == selectedCategory
+                        V1SortMode.entries.forEach { mode ->
+                            val selected = sortMode == mode
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (active) colors.accent else colors.bgPanel)
+                                    .background(if (selected) colors.accentSoft else colors.bgPanel)
                                     .border(
                                         1.dp,
-                                        if (active) colors.accent else colors.borderSubtle,
+                                        if (selected) colors.accentBorder else colors.borderSubtle,
                                         RoundedCornerShape(8.dp),
                                     )
                                     .clickable {
-                                        categoryJumpOpen = false
-                                        onSelectCategory(category)
+                                        onSelectSort(mode)
+                                        filterSheetOpen = false
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
                             ) {
                                 Text(
-                                    text = category.name,
-                                    color = if (active) colors.textOnAccent else colors.textPrimary,
+                                    text = mode.label,
+                                    color = if (selected) colors.accent else colors.textPrimary,
                                     fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 )
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { categoryJumpOpen = false }) {
-                    Text("关闭", color = colors.textSecondary)
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("清晰度", color = colors.textSecondary, fontSize = 12.sp)
+                    val uhdOnly = qualityFilter == V1QualityFilter.UHD_4K
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("全部清晰度" to false, "仅看 4K" to true).forEach { (label, targetUhd) ->
+                            val selected = uhdOnly == targetUhd
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.accentSoft else colors.bgPanel)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accentBorder else colors.borderSubtle,
+                                        RoundedCornerShape(8.dp),
+                                    )
+                                    .clickable {
+                                        if (uhdOnly != targetUhd) onToggleQuality()
+                                        filterSheetOpen = false
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) colors.accent else colors.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
                 }
-            },
-        )
+
+                Spacer(Modifier.height(10.dp))
+            }
+        }
     }
 }
 

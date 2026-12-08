@@ -99,6 +99,7 @@ internal fun SettingsScreen(
     onToggleCloudMultiRange: (Boolean) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
+    var activeSettingsTab by remember { mutableStateOf(0) } // 0 = 片源管理, 1 = 通用设置
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -116,182 +117,215 @@ internal fun SettingsScreen(
             )
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.bgPanel)
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            listOf("片源管理 (${sources.size})", "通用设置").forEachIndexed { idx, label ->
+                val selected = activeSettingsTab == idx
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) colors.bgCard else androidx.compose.ui.graphics.Color.Transparent)
+                        .clickable { activeSettingsTab = idx }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) colors.textPrimary else colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
         LazyColumn(
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // Appearance
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.bgCard)
-                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "界面主题",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+            if (activeSettingsTab == 0) {
+                // Sources header + list
+                item {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onToggleTheme)
-                            .padding(vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (theme == V1ThemeMode.DARK) Icons.Outlined.DarkMode else Icons.Outlined.LightMode,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = if (theme == V1ThemeMode.DARK) "深色极夜模式" else "浅色纸墨模式",
-                                color = colors.textPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
                         Text(
-                            text = "切换",
-                            color = colors.accent,
-                            fontSize = 12.sp,
+                            text = "已配置片源 (${sources.size})",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                    }
-                    HorizontalDivider(color = colors.borderSubtle)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = "网盘多线程分片加速",
-                                color = colors.textPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = if (cloudMultiRangeEnabled) {
-                                    "当前：6 路并发分片（适合低延迟直链，高延迟或限流网盘建议关闭）"
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            IconButton(onClick = onPingAll, enabled = !pingingAll) {
+                                if (pingingAll) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                    )
                                 } else {
-                                    "当前：原生 HTTP/2 单条长连接 + 302 缓存 + 128MB 缓冲（推荐）"
-                                },
-                                color = colors.textSecondary,
-                                fontSize = 11.sp,
-                            )
-                        }
-                        Switch(
-                            checked = cloudMultiRangeEnabled,
-                            onCheckedChange = onToggleCloudMultiRange,
-                        )
-                    }
-                }
-            }
-
-            // Sources header + list
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "片源管理 (${sources.size})",
-                        color = colors.textSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        IconButton(onClick = onPingAll, enabled = !pingingAll) {
-                            if (pingingAll) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = colors.accent,
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Speed,
+                                        contentDescription = "全源测速",
+                                        tint = colors.textPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            IconButton(onClick = onOpenAddSource) {
                                 Icon(
-                                    imageVector = Icons.Outlined.Speed,
-                                    contentDescription = "全源测速",
-                                    tint = colors.textPrimary,
-                                    modifier = Modifier.size(20.dp),
+                                    imageVector = Icons.Outlined.Add,
+                                    contentDescription = "新增片源",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
-                        IconButton(onClick = onOpenAddSource) {
-                            Icon(
-                                imageVector = Icons.Outlined.Add,
-                                contentDescription = "新增片源",
-                                tint = colors.accent,
-                                modifier = Modifier.size(22.dp),
+                    }
+                }
+
+                if (sources.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.bgCard)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
+                                .padding(18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("暂无配置片源，点击右上角 + 添加 AList、Emby 或 TVBox 源", color = colors.textSecondary, fontSize = 12.sp)
+                        }
+                    }
+                } else {
+                    items(sources.distinctBy { it.id }, key = { it.id }) { src ->
+                        SourceListRow(
+                            source = src,
+                            busy = src.id in busySourceIds,
+                            onToggleEnabled = { onToggleSourceEnabled(src, it) },
+                            onEdit = { onOpenEditSource(src) },
+                            onDelete = { onDeleteSource(src) },
+                        )
+                    }
+                }
+            } else {
+                // General Preferences & Maintenance
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.bgCard)
+                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "外观与播放",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onToggleTheme)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (theme == V1ThemeMode.DARK) Icons.Outlined.DarkMode else Icons.Outlined.LightMode,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = if (theme == V1ThemeMode.DARK) "深色极夜模式" else "浅色纸墨模式",
+                                    color = colors.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Text(
+                                text = "切换",
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        HorizontalDivider(color = colors.borderSubtle)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "网盘多线程分片加速",
+                                    color = colors.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (cloudMultiRangeEnabled) {
+                                        "当前：6 路并发分片（适合低延迟直链，高延迟或限流网盘建议关闭）"
+                                    } else {
+                                        "当前：原生 HTTP/2 单条长连接 + 302 缓存 + 128MB 缓冲（推荐）"
+                                    },
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Switch(
+                                checked = cloudMultiRangeEnabled,
+                                onCheckedChange = onToggleCloudMultiRange,
                             )
                         }
                     }
                 }
-            }
 
-            if (sources.isEmpty()) {
+                // App updates & maintenance
                 item {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(colors.bgCard)
-                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
-                            .padding(18.dp),
-                        contentAlignment = Alignment.Center,
+                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp)),
                     ) {
-                        Text("暂无配置片源，点击右上角 + 添加 AList、Emby 或 TVBox 源", color = colors.textSecondary, fontSize = 12.sp)
-                    }
-                }
-            } else {
-                items(sources.distinctBy { it.id }, key = { it.id }) { src ->
-                    SourceListRow(
-                        source = src,
-                        busy = src.id in busySourceIds,
-                        onToggleEnabled = { onToggleSourceEnabled(src, it) },
-                        onEdit = { onOpenEditSource(src) },
-                        onDelete = { onDeleteSource(src) },
-                    )
-                }
-            }
-
-            // App updates & maintenance
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.bgCard)
-                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp)),
-                ) {
-                    SettingsActionRow(
-                        icon = Icons.Outlined.RestartAlt,
-                        title = "恢复默认 TVBox 片源",
-                        subtitle = "重置应用内置 5 个默认片源（保留你的 AList 配置）",
-                        onClick = onRestoreBundledSources,
-                    )
+                        SettingsActionRow(
+                            icon = Icons.Outlined.RestartAlt,
+                            title = "恢复默认 TVBox 片源",
+                            subtitle = "重置应用内置 5 个默认片源（保留你的 Emby 与 AList 配置）",
+                            onClick = onRestoreBundledSources,
+                        )
                     HorizontalDivider(color = colors.borderSubtle)
                     SettingsActionRow(
                         icon = Icons.Outlined.SystemUpdate,
@@ -314,12 +348,13 @@ internal fun SettingsScreen(
                         onClick = onOpenBackup,
                     )
                     HorizontalDivider(color = colors.borderSubtle)
-                    SettingsActionRow(
-                        icon = Icons.Outlined.BugReport,
-                        title = "播放诊断日志",
-                        subtitle = "查看起播分段耗时、网速与异常日志，支持一键复制",
-                        onClick = onOpenRuntimeLogs,
-                    )
+                        SettingsActionRow(
+                            icon = Icons.Outlined.BugReport,
+                            title = "播放诊断日志",
+                            subtitle = "查看起播分段耗时、网速与异常日志，支持一键复制",
+                            onClick = onOpenRuntimeLogs,
+                        )
+                    }
                 }
             }
         }
@@ -370,6 +405,7 @@ private fun SourceListRow(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 Box(
                     modifier = Modifier

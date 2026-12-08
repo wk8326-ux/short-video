@@ -7,7 +7,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Search
@@ -43,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -294,7 +300,97 @@ internal fun DualTrackApp(
                             },
                             onRetry = viewModel::retryDetail,
                             prewarmStage = state.prewarmStage,
+                            onOpenTag = viewModel::openFacetByTag,
+                            onOpenPerson = viewModel::openFacetByPerson,
                         )
+                    }
+                }
+
+                // Related Media by Tag / Actor Subview
+                if (state.facetOpen) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.bgBase)
+                            .statusBarsPadding()
+                            .navigationBarsPadding(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .padding(horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                androidx.compose.material3.IconButton(onClick = viewModel::closeFacet) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                        contentDescription = "返回",
+                                        tint = colors.textPrimary,
+                                    )
+                                }
+                                Text(
+                                    text = state.facetTitle,
+                                    color = colors.textPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            HorizontalDivider(color = colors.borderSubtle)
+                            when {
+                                state.facetLoading -> {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp)
+                                    }
+                                }
+                                !state.facetError.isNullOrBlank() -> {
+                                    EmptyStateView(
+                                        icon = Icons.Outlined.Movie,
+                                        title = "加载失败",
+                                        subtitle = state.facetError.orEmpty(),
+                                    )
+                                }
+                                state.facetItems.isEmpty() -> {
+                                    EmptyStateView(
+                                        icon = Icons.Outlined.Movie,
+                                        title = "暂无更多关联影片",
+                                        subtitle = "当前片库中未找到匹配该标签或演职员的其他影片。",
+                                    )
+                                }
+                                else -> {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(3),
+                                        contentPadding = PaddingValues(
+                                            start = 14.dp,
+                                            end = 14.dp,
+                                            top = 12.dp,
+                                            bottom = 20.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        items(
+                                            state.facetItems.distinctBy { it.id },
+                                            key = { it.id },
+                                        ) { media ->
+                                            PosterCard(
+                                                item = media,
+                                                imageLoader = viewModel.imageLoader,
+                                                resolveImageUrl = viewModel::resolveImageUrl,
+                                                onClick = {
+                                                    viewModel.closeFacet()
+                                                    viewModel.openDetail(media)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

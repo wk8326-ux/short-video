@@ -63,6 +63,7 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 import you.deepfuck.shortvideo.V1PrewarmStage
 import you.deepfuck.shortvideo.data.V1MediaDetail
+import you.deepfuck.shortvideo.data.V1PersonItem
 import you.deepfuck.shortvideo.data.V1MediaRoute
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
 
@@ -83,6 +84,8 @@ internal fun DetailScreen(
     onOpenRoutes: () -> Unit,
     onRetry: () -> Unit,
     prewarmStage: V1PrewarmStage = V1PrewarmStage.IDLE,
+    onOpenTag: (label: String, isGenre: Boolean) -> Unit = { _, _ -> },
+    onOpenPerson: (V1PersonItem) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
     var reverseOrder by remember(detail?.item?.id) { mutableStateOf(false) }
@@ -314,6 +317,7 @@ internal fun DetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         ProgressivePlayButton(
+                            key = "${item.id}:${activeRoute?.routeId.orEmpty()}",
                             label = if (hasResumePoint) {
                                 if (item.episodesCount > 1) "续播 第${targetEpisode}集" else "继续播放"
                             } else {
@@ -443,6 +447,46 @@ internal fun DetailScreen(
                     }
                 }
 
+                // Clickable Genre & Tag Pills (Emby Genres + Tags)
+                val genrePairs = detail.genres.map { it to true }
+                val tagPairs = detail.tags.filterNot { t -> detail.genres.any { it.equals(t, ignoreCase = true) } }.map { it to false }
+                val clickableChips = (genrePairs + tagPairs).distinctBy { it.first.lowercase(Locale.ROOT) }
+                if (clickableChips.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "类型与标签",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                clickableChips.forEach { (chipLabel, isGenre) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.bgCard)
+                                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                            .clickable { onOpenTag(chipLabel, isGenre) }
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = if (isGenre) chipLabel else "# $chipLabel",
+                                            color = colors.textPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Cast & Director Avatar Strip (Emby People)
                 if (detail.people.isNotEmpty()) {
                     item {
@@ -456,7 +500,11 @@ internal fun DetailScreen(
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 items(detail.people, key = { "${it.id}:${it.name}:${it.role}" }) { person ->
                                     Column(
-                                        modifier = Modifier.width(64.dp),
+                                        modifier = Modifier
+                                            .width(64.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { onOpenPerson(person) }
+                                            .padding(vertical = 2.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
@@ -703,6 +751,7 @@ internal fun DetailScreen(
 
 @Composable
 private fun ProgressivePlayButton(
+    key: String,
     label: String,
     enabled: Boolean,
     prewarmStage: V1PrewarmStage,
@@ -710,7 +759,11 @@ private fun ProgressivePlayButton(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalDualTrackColors.current
-    var targetProgress by remember { mutableFloatStateOf(1f) }
+    var targetProgress by remember(key) {
+        mutableFloatStateOf(
+            if (prewarmStage == V1PrewarmStage.RESOLVING_INFO || prewarmStage == V1PrewarmStage.RESOLVING_302) 0.08f else 1f,
+        )
+    }
 
     LaunchedEffect(prewarmStage) {
         when (prewarmStage) {
