@@ -131,6 +131,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.gestures.detectTransformGestures
 
 private val SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -200,9 +202,11 @@ internal fun DualTrackPlayerScreen(
     var scrubTargetMs by remember { mutableLongStateOf(0L) }
     var sideHud by remember { mutableStateOf<Pair<SideHudKind, Float>?>(null) }
 
+    val isLandscape = fullscreen || stageSize.width > stageSize.height
     val currentSnapshot by rememberUpdatedState(snapshot)
     val currentBrightness by rememberUpdatedState(brightness)
     val currentLocked by rememberUpdatedState(locked)
+    val currentLandscape by rememberUpdatedState(isLandscape)
 
     fun bumpOsd() {
         osdVisible = true
@@ -285,9 +289,19 @@ internal fun DualTrackPlayerScreen(
                             onTap = {
                                 if (currentLocked) {
                                     osdVisible = !osdVisible
+                                } else if (currentLandscape) {
+                                    // Landscape: tapping blank area only toggles OSD menu/seekbar
+                                    osdVisible = !osdVisible
+                                    if (osdVisible) osdInteractionSeq += 1
                                 } else {
-                                    onTogglePlayback()
-                                    bumpOsd()
+                                    // Portrait: playing -> pause & show OSD; paused -> resume & hide OSD
+                                    if (currentSnapshot.playWhenReady) {
+                                        onTogglePlayback()
+                                        bumpOsd()
+                                    } else {
+                                        onTogglePlayback()
+                                        osdVisible = false
+                                    }
                                 }
                             },
                             onDoubleTap = { offset ->
@@ -484,16 +498,21 @@ internal fun DualTrackPlayerScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(64.dp)
+                        .size(56.dp)
                         .bounceClickable(pressedScale = 0.86f, haptic = true) {
+                            val wasPlaying = snapshot.playWhenReady
                             onTogglePlayback()
-                            bumpOsd()
+                            if (wasPlaying) {
+                                bumpOsd()
+                            } else {
+                                osdVisible = false
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     SleekCenterPlayPauseIcon(
                         isPlaying = snapshot.playWhenReady,
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(32.dp),
                     )
                 }
             }
@@ -675,7 +694,7 @@ internal fun DualTrackPlayerScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.LockOpen,
+                            imageVector = Icons.Outlined.Lock,
                             contentDescription = null,
                             tint = Color.Black.copy(alpha = 0.48f),
                             modifier = Modifier
@@ -683,7 +702,7 @@ internal fun DualTrackPlayerScreen(
                                 .offset(y = 1.dp),
                         )
                         Icon(
-                            imageVector = Icons.Outlined.LockOpen,
+                            imageVector = Icons.Outlined.Lock,
                             contentDescription = "锁定屏幕",
                             tint = Color.White,
                             modifier = Modifier.size(22.dp),
@@ -853,7 +872,7 @@ internal fun DualTrackPlayerScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Lock,
+                        imageVector = Icons.Outlined.LockOpen,
                         contentDescription = null,
                         tint = Color.Black.copy(alpha = 0.48f),
                         modifier = Modifier
@@ -861,7 +880,7 @@ internal fun DualTrackPlayerScreen(
                             .offset(y = 1.dp),
                     )
                     Icon(
-                        imageVector = Icons.Outlined.Lock,
+                        imageVector = Icons.Outlined.LockOpen,
                         contentDescription = "解锁屏幕",
                         tint = Color.White,
                         modifier = Modifier.size(22.dp),
@@ -1499,13 +1518,15 @@ internal fun InAppFloatingMiniPlayer(
     onExpand: () -> Unit,
     onTogglePlayback: () -> Unit,
     onClose: () -> Unit,
-    onSystemPip: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
-    val miniWidthDp = 216.dp
-    val miniHeightDp = 122.dp
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsSeq by remember { mutableIntStateOf(0) }
+    var appeared by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        appeared = true
+    }
 
     LaunchedEffect(controlsVisible, controlsSeq, snapshot.playWhenReady) {
         if (controlsVisible && snapshot.playWhenReady) {
@@ -1514,12 +1535,40 @@ internal fun InAppFloatingMiniPlayer(
         }
     }
 
+    val enterScale by animateFloatAsState(
+        targetValue = if (appeared) 1f else 0.78f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "mini_enter_scale",
+    )
+    val enterAlpha by animateFloatAsState(
+        targetValue = if (appeared) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "mini_enter_alpha",
+    )
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val marginPx = with(density) { 12.dp.toPx() }
         val topSafePx = with(density) { 48.dp.toPx() }
         val bottomSafePx = with(density) { 84.dp.toPx() }
-        val miniWPx = with(density) { miniWidthDp.toPx() }
-        val miniHPx = with(density) { miniHeightDp.toPx() }
+        val maxAllowedWidthDp = (maxWidth.value - 24f).coerceIn(220f, 340f)
+        val minAllowedWidthDp = 152f
+
+        var targetWidthDp by remember { mutableFloatStateOf(212f.coerceAtMost(maxAllowedWidthDp)) }
+        val animatedWidthDp by animateDpAsState(
+            targetValue = targetWidthDp.coerceIn(minAllowedWidthDp, maxAllowedWidthDp).dp,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+            label = "mini_width",
+        )
+        val animatedHeightDp = animatedWidthDp * (9f / 16f)
+
+        val miniWPx = with(density) { animatedWidthDp.toPx() }
+        val miniHPx = with(density) { animatedHeightDp.toPx() }
         val maxX = (constraints.maxWidth - miniWPx - marginPx).coerceAtLeast(marginPx)
         val maxY = (constraints.maxHeight - miniHPx - bottomSafePx).coerceAtLeast(topSafePx)
 
@@ -1531,22 +1580,38 @@ internal fun InAppFloatingMiniPlayer(
         Box(
             modifier = Modifier
                 .offset { IntOffset(clampedX.roundToInt(), clampedY.roundToInt()) }
-                .width(miniWidthDp)
-                .height(miniHeightDp)
-                .shadow(12.dp, RoundedCornerShape(12.dp))
+                .width(animatedWidthDp)
+                .height(animatedHeightDp)
+                .graphicsLayer {
+                    scaleX = enterScale
+                    scaleY = enterScale
+                    alpha = enterAlpha
+                }
+                .shadow(14.dp, RoundedCornerShape(12.dp))
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black)
                 .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
-                .pointerInput(maxX, maxY) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        offsetX = (offsetX + dragAmount.x).coerceIn(marginPx, maxX)
-                        offsetY = (offsetY + dragAmount.y).coerceIn(topSafePx, maxY)
+                .pointerInput(maxX, maxY, maxAllowedWidthDp) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        if (zoom != 1f) {
+                            targetWidthDp = (targetWidthDp * zoom).coerceIn(minAllowedWidthDp, maxAllowedWidthDp)
+                        }
+                        offsetX = (offsetX + pan.x).coerceIn(marginPx, maxX)
+                        offsetY = (offsetY + pan.y).coerceIn(topSafePx, maxY)
                     }
                 }
-                .clickable {
-                    controlsVisible = !controlsVisible
-                    if (controlsVisible) controlsSeq += 1
+                .pointerInput(maxAllowedWidthDp) {
+                    detectTapGestures(
+                        onTap = {
+                            controlsVisible = !controlsVisible
+                            if (controlsVisible) controlsSeq += 1
+                        },
+                        onDoubleTap = {
+                            val compact = 208f.coerceAtMost(maxAllowedWidthDp)
+                            val expanded = 304f.coerceAtMost(maxAllowedWidthDp)
+                            targetWidthDp = if (targetWidthDp < (compact + expanded) / 2f) expanded else compact
+                        },
+                    )
                 },
         ) {
             AndroidView(
@@ -1610,41 +1675,21 @@ internal fun InAppFloatingMiniPlayer(
                         )
                     }
 
-                    // Top-right System PiP (optional) + Expand back to full player
-                    Row(
+                    // Top-right Expand back to full player
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            .padding(4.dp)
+                            .size(28.dp)
+                            .bounceClickable(pressedScale = 0.86f, haptic = true) { onExpand() },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        onSystemPip?.let { sysPip ->
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .bounceClickable(pressedScale = 0.86f, haptic = true) { sysPip() },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.PictureInPictureAlt,
-                                    contentDescription = "系统画中画",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .bounceClickable(pressedScale = 0.86f, haptic = true) { onExpand() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Fullscreen,
-                                contentDescription = "还原全屏",
-                                tint = Color.White,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Outlined.Fullscreen,
+                            contentDescription = "还原全屏",
+                            tint = Color.White,
+                            modifier = Modifier.size(17.dp),
+                        )
                     }
 
                     // Center Play/Pause
@@ -1652,7 +1697,7 @@ internal fun InAppFloatingMiniPlayer(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .size(40.dp)
+                                .size(38.dp)
                                 .bounceClickable(pressedScale = 0.86f, haptic = true) {
                                     onTogglePlayback()
                                     controlsSeq += 1
@@ -1661,7 +1706,7 @@ internal fun InAppFloatingMiniPlayer(
                         ) {
                             SleekCenterPlayPauseIcon(
                                 isPlaying = snapshot.playWhenReady,
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(24.dp),
                             )
                         }
                     }

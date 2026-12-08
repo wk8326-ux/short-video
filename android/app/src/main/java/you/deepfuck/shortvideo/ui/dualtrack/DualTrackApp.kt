@@ -462,7 +462,6 @@ internal fun DualTrackApp(
                                 inAppMiniPlayer = false
                                 viewModel.closePlayer()
                             },
-                            onSystemPip = onPipRequested,
                         )
                     } else {
                         DualTrackPlayerScreen(
