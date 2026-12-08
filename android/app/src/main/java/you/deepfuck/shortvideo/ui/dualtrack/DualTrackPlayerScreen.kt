@@ -118,6 +118,19 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.IntOffset
 
 private val SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -185,7 +198,7 @@ internal fun DualTrackPlayerScreen(
 
     var scrubbing by remember { mutableStateOf(false) }
     var scrubTargetMs by remember { mutableLongStateOf(0L) }
-    var centerHud by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var sideHud by remember { mutableStateOf<Pair<SideHudKind, Float>?>(null) }
 
     val currentSnapshot by rememberUpdatedState(snapshot)
     val currentBrightness by rememberUpdatedState(brightness)
@@ -198,15 +211,15 @@ internal fun DualTrackPlayerScreen(
 
     LaunchedEffect(osdVisible, osdInteractionSeq, snapshot.isPlaying, locked) {
         if (osdVisible && snapshot.isPlaying && !locked && !scrubbing) {
-            delay(4500L)
+            delay(3200L)
             osdVisible = false
         }
     }
 
-    LaunchedEffect(centerHud) {
-        if (centerHud != null) {
+    LaunchedEffect(sideHud) {
+        if (sideHud != null) {
             delay(900L)
-            centerHud = null
+            sideHud = null
         }
     }
 
@@ -273,8 +286,8 @@ internal fun DualTrackPlayerScreen(
                                 if (currentLocked) {
                                     osdVisible = !osdVisible
                                 } else {
-                                    osdVisible = !osdVisible
-                                    if (osdVisible) osdInteractionSeq += 1
+                                    onTogglePlayback()
+                                    bumpOsd()
                                 }
                             },
                             onDoubleTap = { offset ->
@@ -289,10 +302,7 @@ internal fun DualTrackPlayerScreen(
                                         onSeekBy(10_000L)
                                         bumpOsd()
                                     }
-                                    else -> {
-                                        onTogglePlayback()
-                                        bumpOsd()
-                                    }
+                                    else -> Unit
                                 }
                             },
                             onLongPress = {
@@ -363,14 +373,14 @@ internal fun DualTrackPlayerScreen(
                                             .coerceIn(0.05f, 1.0f)
                                         brightness = nextB
                                         window?.attributes = window?.attributes?.apply { screenBrightness = nextB }
-                                        centerHud = "亮度 ${(nextB * 100).roundToInt()}%" to null
+                                        sideHud = SideHudKind.BRIGHTNESS to nextB
                                     }
                                     GestureMode.VOLUME -> {
                                         change.consume()
                                         val nextV = (startVolume - (totalDy / (stageSize.height * 0.65f)))
                                             .coerceIn(0f, 1.0f)
                                         onSetVolume(nextV)
-                                        centerHud = "音量 ${(nextV * 100).roundToInt()}%" to null
+                                        sideHud = SideHudKind.VOLUME to nextV
                                     }
                                     GestureMode.SEEK -> {
                                         change.consume()
@@ -407,30 +417,32 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Center gesture HUD (brightness / volume only, never overlapping loading pill)
-            if (!showLoadingOverlay) centerHud?.let { (main, delta) ->
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.Black.copy(alpha = 0.76f))
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        text = main,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (!delta.isNullOrBlank()) {
-                        Text(
-                            text = delta,
-                            color = Color(0xFF93C5FD),
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
+            // Slim vertical Brightness (left) & Volume (right) side sliders
+            AnimatedVisibility(
+                visible = sideHud?.first == SideHudKind.BRIGHTNESS,
+                enter = fadeIn(tween(110)),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 22.dp),
+            ) {
+                SleekSideSliderHud(
+                    kind = SideHudKind.BRIGHTNESS,
+                    value = sideHud?.second ?: brightness,
+                )
+            }
+            AnimatedVisibility(
+                visible = sideHud?.first == SideHudKind.VOLUME,
+                enter = fadeIn(tween(110)),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 22.dp),
+            ) {
+                SleekSideSliderHud(
+                    kind = SideHudKind.VOLUME,
+                    value = sideHud?.second ?: snapshot.volume,
+                )
             }
 
             // Compact single-line status pill during Preparing / Buffering / Source switching
@@ -459,29 +471,29 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Center Play/Pause overlay button: hidden during normal unpaused playback when OSD fades out
+            // Sleek geometric Center Play/Pause button (pure vector, no circle background)
             val showCenterPlayPause = !locked &&
                 !showLoadingOverlay &&
                 playerState != V1PlayerMachineState.FATAL_ERROR &&
-                centerHud == null &&
                 (osdVisible || !snapshot.playWhenReady)
-            if (showCenterPlayPause) {
+            AnimatedVisibility(
+                visible = showCenterPlayPause,
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .clickable {
+                        .size(64.dp)
+                        .bounceClickable(pressedScale = 0.86f, haptic = true) {
                             onTogglePlayback()
                             bumpOsd()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = if (snapshot.playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                        contentDescription = if (snapshot.playWhenReady) "暂停" else "播放",
-                        tint = Color.White,
-                        modifier = Modifier.size(42.dp),
+                    SleekCenterPlayPauseIcon(
+                        isPlaying = snapshot.playWhenReady,
+                        modifier = Modifier.size(44.dp),
                     )
                 }
             }
@@ -649,15 +661,13 @@ internal fun DualTrackPlayerScreen(
                         }
                     }
 
-                    // Left-Center Screen Lock Button (borderless dark translucent pill + tactile bounce)
+                    // Left-Center Screen Lock Button (pure icon only, no background circle)
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .padding(start = 18.dp)
+                            .padding(start = 16.dp)
                             .size(44.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.44f))
-                            .bounceClickable(pressedScale = 0.88f, haptic = true) {
+                            .bounceClickable(pressedScale = 0.86f, haptic = true) {
                                 locked = true
                                 osdVisible = false
                                 lockFeedbackHold = true
@@ -666,9 +676,17 @@ internal fun DualTrackPlayerScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.LockOpen,
+                            contentDescription = null,
+                            tint = Color.Black.copy(alpha = 0.48f),
+                            modifier = Modifier
+                                .size(22.dp)
+                                .offset(y = 1.dp),
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.LockOpen,
                             contentDescription = "锁定屏幕",
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(22.dp),
                         )
                     }
 
@@ -803,17 +821,17 @@ internal fun DualTrackPlayerScreen(
                 }
             }
 
-            // Screen Lock Unlock Button (holds briefly on lock for clear visual confirmation)
+            // Screen Lock Unlock Button (pure icon only, holds briefly on lock for confirmation)
             AnimatedVisibility(
                 visible = locked && (osdVisible || lockFeedbackHold),
                 enter = fadeIn(tween(150)),
                 exit = fadeOut(tween(260)),
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .padding(start = 18.dp),
+                    .padding(start = 16.dp),
             ) {
                 val lockPopScale by animateFloatAsState(
-                    targetValue = if (lockFeedbackHold) 1.08f else 1f,
+                    targetValue = if (lockFeedbackHold) 1.12f else 1f,
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioMediumBouncy,
                         stiffness = Spring.StiffnessMedium,
@@ -827,9 +845,7 @@ internal fun DualTrackPlayerScreen(
                             scaleX = lockPopScale
                             scaleY = lockPopScale
                         }
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.50f))
-                        .bounceClickable(pressedScale = 0.88f, haptic = true) {
+                        .bounceClickable(pressedScale = 0.86f, haptic = true) {
                             locked = false
                             lockFeedbackHold = false
                             bumpOsd()
@@ -838,9 +854,17 @@ internal fun DualTrackPlayerScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Lock,
+                        contentDescription = null,
+                        tint = Color.Black.copy(alpha = 0.48f),
+                        modifier = Modifier
+                            .size(22.dp)
+                            .offset(y = 1.dp),
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.Lock,
                         contentDescription = "解锁屏幕",
                         tint = Color.White,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
             }
@@ -1297,6 +1321,373 @@ private fun CompactSeekBar(
                 radius = thumbR,
                 center = Offset(playX, y),
             )
+        }
+    }
+}
+
+
+private enum class SideHudKind { BRIGHTNESS, VOLUME }
+
+@Composable
+private fun SleekSideSliderHud(
+    kind: SideHudKind,
+    value: Float,
+) {
+    val clamped = value.coerceIn(0f, 1f)
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.Black.copy(alpha = 0.44f))
+            .padding(horizontal = 7.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        androidx.compose.foundation.Canvas(modifier = Modifier.size(14.dp)) {
+            val c = Offset(size.width / 2f, size.height / 2f)
+            if (kind == SideHudKind.BRIGHTNESS) {
+                val coreR = size.minDimension * 0.22f
+                drawCircle(color = Color.White, radius = coreR, center = c)
+                val inner = size.minDimension * 0.34f
+                val outer = size.minDimension * 0.48f
+                for (i in 0 until 8) {
+                    val rad = Math.toRadians(i * 45.0)
+                    val dx = kotlin.math.cos(rad).toFloat()
+                    val dy = kotlin.math.sin(rad).toFloat()
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(c.x + dx * inner, c.y + dy * inner),
+                        end = Offset(c.x + dx * outer, c.y + dy * outer),
+                        strokeWidth = 1.4.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
+            } else {
+                val w = size.width
+                val h = size.height
+                val body = Path().apply {
+                    moveTo(w * 0.14f, h * 0.36f)
+                    lineTo(w * 0.36f, h * 0.36f)
+                    lineTo(w * 0.62f, h * 0.16f)
+                    lineTo(w * 0.62f, h * 0.84f)
+                    lineTo(w * 0.36f, h * 0.64f)
+                    lineTo(w * 0.14f, h * 0.64f)
+                    close()
+                }
+                drawPath(path = body, color = Color.White)
+                if (clamped > 0.01f) {
+                    drawArc(
+                        color = Color.White,
+                        startAngle = -45f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(w * 0.56f, h * 0.28f),
+                        size = Size(w * 0.34f, h * 0.44f),
+                        style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(104.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White.copy(alpha = 0.24f)),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(clamped)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.White),
+            )
+        }
+        Text(
+            text = "${(clamped * 100).roundToInt()}%",
+            color = Color.White.copy(alpha = 0.92f),
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun SleekCenterPlayPauseIcon(
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    androidx.compose.foundation.Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val shadowOffsetY = 1.8.dp.toPx()
+        val shadowColor = Color.Black.copy(alpha = 0.36f)
+        if (isPlaying) {
+            val barW = w * 0.22f
+            val barH = h * 0.64f
+            val gap = w * 0.16f
+            val top = (h - barH) / 2f
+            val left1 = (w - barW * 2f - gap) / 2f
+            val left2 = left1 + barW + gap
+            val r = CornerRadius(barW * 0.48f, barW * 0.48f)
+            drawRoundRect(
+                color = shadowColor,
+                topLeft = Offset(left1, top + shadowOffsetY),
+                size = Size(barW, barH),
+                cornerRadius = r,
+            )
+            drawRoundRect(
+                color = shadowColor,
+                topLeft = Offset(left2, top + shadowOffsetY),
+                size = Size(barW, barH),
+                cornerRadius = r,
+            )
+            drawRoundRect(
+                color = Color.White,
+                topLeft = Offset(left1, top),
+                size = Size(barW, barH),
+                cornerRadius = r,
+            )
+            drawRoundRect(
+                color = Color.White,
+                topLeft = Offset(left2, top),
+                size = Size(barW, barH),
+                cornerRadius = r,
+            )
+        } else {
+            val strokeW = w * 0.10f
+            val left = w * 0.28f
+            val right = w * 0.80f
+            val top = h * 0.20f
+            val bottom = h * 0.80f
+            val midY = h * 0.50f
+            val shadowPath = Path().apply {
+                moveTo(left, top + shadowOffsetY)
+                lineTo(right, midY + shadowOffsetY)
+                lineTo(left, bottom + shadowOffsetY)
+                close()
+            }
+            val triPath = Path().apply {
+                moveTo(left, top)
+                lineTo(right, midY)
+                lineTo(left, bottom)
+                close()
+            }
+            drawPath(path = shadowPath, color = shadowColor)
+            drawPath(
+                path = shadowPath,
+                color = shadowColor,
+                style = Stroke(width = strokeW, join = StrokeJoin.Round, cap = StrokeCap.Round),
+            )
+            drawPath(path = triPath, color = Color.White)
+            drawPath(
+                path = triPath,
+                color = Color.White,
+                style = Stroke(width = strokeW, join = StrokeJoin.Round, cap = StrokeCap.Round),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun InAppFloatingMiniPlayer(
+    player: ExoPlayer,
+    snapshot: PlayerSnapshot,
+    playerState: V1PlayerMachineState,
+    aspectMode: V1AspectMode,
+    onExpand: () -> Unit,
+    onTogglePlayback: () -> Unit,
+    onClose: () -> Unit,
+    onSystemPip: (() -> Unit)? = null,
+) {
+    val density = LocalDensity.current
+    val miniWidthDp = 216.dp
+    val miniHeightDp = 122.dp
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsSeq by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(controlsVisible, controlsSeq, snapshot.playWhenReady) {
+        if (controlsVisible && snapshot.playWhenReady) {
+            delay(2600L)
+            controlsVisible = false
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val marginPx = with(density) { 12.dp.toPx() }
+        val topSafePx = with(density) { 48.dp.toPx() }
+        val bottomSafePx = with(density) { 84.dp.toPx() }
+        val miniWPx = with(density) { miniWidthDp.toPx() }
+        val miniHPx = with(density) { miniHeightDp.toPx() }
+        val maxX = (constraints.maxWidth - miniWPx - marginPx).coerceAtLeast(marginPx)
+        val maxY = (constraints.maxHeight - miniHPx - bottomSafePx).coerceAtLeast(topSafePx)
+
+        var offsetX by remember(constraints.maxWidth) { mutableFloatStateOf(maxX) }
+        var offsetY by remember(constraints.maxHeight) { mutableFloatStateOf(maxY) }
+        val clampedX = offsetX.coerceIn(marginPx, maxX)
+        val clampedY = offsetY.coerceIn(topSafePx, maxY)
+
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(clampedX.roundToInt(), clampedY.roundToInt()) }
+                .width(miniWidthDp)
+                .height(miniHeightDp)
+                .shadow(12.dp, RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black)
+                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+                .pointerInput(maxX, maxY) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        offsetX = (offsetX + dragAmount.x).coerceIn(marginPx, maxX)
+                        offsetY = (offsetY + dragAmount.y).coerceIn(topSafePx, maxY)
+                    }
+                }
+                .clickable {
+                    controlsVisible = !controlsVisible
+                    if (controlsVisible) controlsSeq += 1
+                },
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        keepScreenOn = true
+                        setShutterBackgroundColor(AndroidColor.BLACK)
+                        this.player = player
+                        resizeMode = aspectResizeMode(aspectMode)
+                    }
+                },
+                update = { view ->
+                    if (view.player !== player) view.player = player
+                    view.resizeMode = aspectResizeMode(aspectMode)
+                },
+                onRelease = { it.player = null },
+            )
+
+            val isBuffering = playerState in setOf(
+                V1PlayerMachineState.PREPARING,
+                V1PlayerMachineState.BUFFERING,
+                V1PlayerMachineState.SOURCE_SWITCHING,
+            )
+            if (isBuffering) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(22.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                )
+            }
+
+            AnimatedVisibility(
+                visible = controlsVisible,
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.28f)),
+                ) {
+                    // Top-left Close
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .size(28.dp)
+                            .bounceClickable(pressedScale = 0.86f, haptic = true) { onClose() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "关闭浮窗",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    // Top-right System PiP (optional) + Expand back to full player
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        onSystemPip?.let { sysPip ->
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .bounceClickable(pressedScale = 0.86f, haptic = true) { sysPip() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PictureInPictureAlt,
+                                    contentDescription = "系统画中画",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .bounceClickable(pressedScale = 0.86f, haptic = true) { onExpand() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Fullscreen,
+                                contentDescription = "还原全屏",
+                                tint = Color.White,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                    }
+
+                    // Center Play/Pause
+                    if (!isBuffering) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(40.dp)
+                                .bounceClickable(pressedScale = 0.86f, haptic = true) {
+                                    onTogglePlayback()
+                                    controlsSeq += 1
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SleekCenterPlayPauseIcon(
+                                isPlaying = snapshot.playWhenReady,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Ultra-thin bottom playback progress bar
+            val progressFraction = if (snapshot.durationMs > 0L) {
+                (snapshot.positionMs.toFloat() / snapshot.durationMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(Color.White.copy(alpha = 0.22f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progressFraction)
+                        .fillMaxHeight()
+                        .background(Color(0xFF93C5FD)),
+                )
+            }
         }
     }
 }

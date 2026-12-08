@@ -84,6 +84,18 @@ internal fun DualTrackApp(
     var backupDialogOpen by remember { mutableStateOf(false) }
     var backupExportJson by remember { mutableStateOf("") }
     var runtimeLogsText by remember { mutableStateOf("") }
+    var inAppMiniPlayer by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.playerOpen, pipMode) {
+        if (!state.playerOpen || pipMode) {
+            inAppMiniPlayer = false
+        }
+    }
+    LaunchedEffect(state.playInfo?.mediaUrl, state.playerEpisode) {
+        if (state.playerOpen && !pipMode) {
+            inAppMiniPlayer = false
+        }
+    }
 
     DualTrackTheme(mode = state.theme) {
         val colors = LocalDualTrackColors.current
@@ -96,24 +108,25 @@ internal fun DualTrackApp(
                 BackHandler(enabled = state.drawerMode != null) {
                     viewModel.openDrawer(null)
                 }
-                BackHandler(enabled = state.playerOpen && state.drawerMode == null) {
+                val fullPlayerVisible = state.playerOpen && (!inAppMiniPlayer || pipMode)
+                BackHandler(enabled = fullPlayerVisible && state.drawerMode == null) {
                     if (fullscreen) {
                         onFullscreenChanged(false)
                     } else {
                         viewModel.closePlayer()
                     }
                 }
-                BackHandler(enabled = !state.playerOpen && state.facetOpen) {
+                BackHandler(enabled = !fullPlayerVisible && state.facetOpen) {
                     viewModel.closeFacet()
                 }
-                BackHandler(enabled = !state.playerOpen && !state.facetOpen && state.detailOpen) {
+                BackHandler(enabled = !fullPlayerVisible && !state.facetOpen && state.detailOpen) {
                     viewModel.closeDetail()
                 }
-                BackHandler(enabled = !state.playerOpen && !state.facetOpen && !state.detailOpen && state.historyOpen) {
+                BackHandler(enabled = !fullPlayerVisible && !state.facetOpen && !state.detailOpen && state.historyOpen) {
                     viewModel.closeHistory()
                 }
                 val activeCatalogSource = state.sources.firstOrNull { it.id == state.selectedCatalogSourceId }
-                val canNavigateUpFolder = !state.playerOpen &&
+                val canNavigateUpFolder = !fullPlayerVisible &&
                     !state.facetOpen &&
                     !state.detailOpen &&
                     !state.historyOpen &&
@@ -125,7 +138,7 @@ internal fun DualTrackApp(
                     viewModel.navigateUpAlistFolder()
                 }
                 BackHandler(
-                    enabled = !state.playerOpen &&
+                    enabled = !fullPlayerVisible &&
                         !state.facetOpen &&
                         !state.detailOpen &&
                         !state.historyOpen &&
@@ -437,44 +450,65 @@ internal fun DualTrackApp(
                     val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
                         ?: detail.routes.firstOrNull()
                     val isFav = detail.item.id in state.favoriteIds
-                    DualTrackPlayerScreen(
-                        detail = detail,
-                        snapshot = snapshot,
-                        player = viewModel.playback.player,
-                        playerState = state.playerState,
-                        statusText = state.playerStatusText,
-                        fatalErrorCode = state.fatalErrorCode,
-                        episode = state.playerEpisode,
-                        activeRoute = activeRoute,
-                        playInfo = state.playInfo,
-                        hasSubtitles = state.subtitleTracks.isNotEmpty(),
-                        isFavorite = isFav,
-                        aspectMode = state.aspectMode,
-                        fullscreen = fullscreen,
-                        pipMode = pipMode,
-                        fallbackNotice = state.fallbackNotice,
-                        onClose = {
-                            if (fullscreen) onFullscreenChanged(false)
-                            viewModel.closePlayer()
-                        },
-                        onTogglePlayback = viewModel.playback::togglePlayback,
-                        onSeekTo = viewModel.playback::seekTo,
-                        onSeekBy = viewModel.playback::seekBy,
-                        onSetSpeed = viewModel.playback::setPlaybackSpeed,
-                        onSetVolume = viewModel.playback::setVolume,
-                        onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
-                        onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
-                        onCycleAspect = viewModel::cycleAspectMode,
-                        onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
-                        onRequestPip = onPipRequested,
-                        onOpenDrawer = viewModel::openDrawer,
-                        onUndoFallback = viewModel::undoFallback,
-                        onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
-                        onSearchOtherSources = {
-                            if (fullscreen) onFullscreenChanged(false)
-                            viewModel.searchOtherSources(detail.item.title)
-                        },
-                    )
+                    if (inAppMiniPlayer && !pipMode) {
+                        InAppFloatingMiniPlayer(
+                            player = viewModel.playback.player,
+                            snapshot = snapshot,
+                            playerState = state.playerState,
+                            aspectMode = state.aspectMode,
+                            onExpand = { inAppMiniPlayer = false },
+                            onTogglePlayback = viewModel.playback::togglePlayback,
+                            onClose = {
+                                inAppMiniPlayer = false
+                                viewModel.closePlayer()
+                            },
+                            onSystemPip = onPipRequested,
+                        )
+                    } else {
+                        DualTrackPlayerScreen(
+                            detail = detail,
+                            snapshot = snapshot,
+                            player = viewModel.playback.player,
+                            playerState = state.playerState,
+                            statusText = state.playerStatusText,
+                            fatalErrorCode = state.fatalErrorCode,
+                            episode = state.playerEpisode,
+                            activeRoute = activeRoute,
+                            playInfo = state.playInfo,
+                            hasSubtitles = state.subtitleTracks.isNotEmpty(),
+                            isFavorite = isFav,
+                            aspectMode = state.aspectMode,
+                            fullscreen = fullscreen,
+                            pipMode = pipMode,
+                            fallbackNotice = state.fallbackNotice,
+                            onClose = {
+                                if (fullscreen) onFullscreenChanged(false)
+                                inAppMiniPlayer = false
+                                viewModel.closePlayer()
+                            },
+                            onTogglePlayback = viewModel.playback::togglePlayback,
+                            onSeekTo = viewModel.playback::seekTo,
+                            onSeekBy = viewModel.playback::seekBy,
+                            onSetSpeed = viewModel.playback::setPlaybackSpeed,
+                            onSetVolume = viewModel.playback::setVolume,
+                            onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
+                            onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
+                            onCycleAspect = viewModel::cycleAspectMode,
+                            onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
+                            onRequestPip = {
+                                if (fullscreen) onFullscreenChanged(false)
+                                inAppMiniPlayer = true
+                            },
+                            onOpenDrawer = viewModel::openDrawer,
+                            onUndoFallback = viewModel::undoFallback,
+                            onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
+                            onSearchOtherSources = {
+                                if (fullscreen) onFullscreenChanged(false)
+                                inAppMiniPlayer = false
+                                viewModel.searchOtherSources(detail.item.title)
+                            },
+                        )
+                    }
                 }
 
                 // Context Drawer (Routes / Episodes / Audio Tracks / Settings)
