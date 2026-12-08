@@ -608,13 +608,6 @@ internal fun DualTrackPlayerScreen(
                                     color = Color(0xFF93C5FD),
                                     fontSize = 11.sp,
                                 )
-                                playInfo?.let { info ->
-                                    Text(
-                                        text = if (info.playMode == "direct") "302 直链" else "代理流 · 206",
-                                        color = Color.White.copy(alpha = 0.72f),
-                                        fontSize = 10.sp,
-                                    )
-                                }
                             }
                         }
 
@@ -641,6 +634,29 @@ internal fun DualTrackPlayerScreen(
                                 tint = Color.White,
                             )
                         }
+                    }
+
+                    // Left-Center Screen Lock Button (same position as Unlock button for closed-loop UX)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 18.dp)
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.56f))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            .clickable {
+                                locked = true
+                                osdVisible = false
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.LockOpen,
+                            contentDescription = "锁定屏幕",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
 
                     // Bottom OSD Bar
@@ -761,14 +777,6 @@ internal fun DualTrackPlayerScreen(
                                             .padding(horizontal = 8.dp, vertical = 6.dp),
                                     )
                                 }
-                                IconButton(onClick = { locked = true; osdVisible = false }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.LockOpen,
-                                        contentDescription = "锁定屏幕",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(19.dp),
-                                    )
-                                }
                                 IconButton(onClick = { onToggleFullscreen(); bumpOsd() }) {
                                     Icon(
                                         imageVector = if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
@@ -807,27 +815,27 @@ internal fun DualTrackPlayerScreen(
                 }
             }
         } else if (showLoadingOverlay) {
-            // PiP mode: show compact buffering/resolving pill at BottomCenter,
-            // staying clear of system PiP center play/pause and top-corner buttons.
+            // PiP mode: anchor compact buffering pill at TopStart to stay clear of
+            // system PiP center/bottom play-pause controls and top-right close button.
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .align(Alignment.TopStart)
+                    .padding(start = 8.dp, top = 6.dp, end = 48.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color.Black.copy(alpha = 0.62f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(10.dp),
+                    modifier = Modifier.size(9.dp),
                     color = Color.White,
-                    strokeWidth = 1.5.dp,
+                    strokeWidth = 1.4.dp,
                 )
                 Text(
                     text = loadingPillLabel,
                     color = Color.White,
-                    fontSize = 10.sp,
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

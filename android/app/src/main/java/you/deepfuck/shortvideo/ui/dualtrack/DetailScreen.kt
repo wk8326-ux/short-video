@@ -331,6 +331,34 @@ internal fun DetailScreen(
                                 .height(42.dp),
                         )
 
+                        if (detail.routes.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.bgCard)
+                                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onOpenRoutes),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.SwapHoriz,
+                                    contentDescription = "切换线路",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                activeRoute?.let { route ->
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(5.dp),
+                                    ) {
+                                        HealthDot(route.health)
+                                    }
+                                }
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .size(42.dp)
@@ -350,64 +378,6 @@ internal fun DetailScreen(
                                 tint = if (isFavorite) colors.accent else colors.textPrimary,
                                 modifier = Modifier.size(20.dp),
                             )
-                        }
-                    }
-                }
-
-                if (detail.routes.isNotEmpty()) {
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.bgCard)
-                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
-                                .clickable(onClick = onOpenRoutes)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                activeRoute?.let { HealthDot(it.health) }
-                                Column {
-                                    Text(
-                                        text = activeRoute?.name ?: "选择播放线路",
-                                        color = colors.textPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = activeRoute?.let {
-                                            "${it.protocol} · ${it.latencyMs}ms · 共 ${detail.routes.size} 条线路"
-                                        } ?: "暂无可用线路",
-                                        color = colors.textSecondary,
-                                        fontSize = 11.sp,
-                                    )
-                                }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = "切源",
-                                    color = colors.accent,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Icon(
-                                    imageVector = Icons.Outlined.ExpandMore,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
                         }
                     }
                 }

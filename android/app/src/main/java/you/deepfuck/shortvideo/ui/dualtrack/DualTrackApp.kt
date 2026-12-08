@@ -96,14 +96,18 @@ internal fun DualTrackApp(
                         viewModel.closePlayer()
                     }
                 }
-                BackHandler(enabled = !state.playerOpen && state.detailOpen) {
+                BackHandler(enabled = !state.playerOpen && state.facetOpen) {
+                    viewModel.closeFacet()
+                }
+                BackHandler(enabled = !state.playerOpen && !state.facetOpen && state.detailOpen) {
                     viewModel.closeDetail()
                 }
-                BackHandler(enabled = !state.playerOpen && !state.detailOpen && state.historyOpen) {
+                BackHandler(enabled = !state.playerOpen && !state.facetOpen && !state.detailOpen && state.historyOpen) {
                     viewModel.closeHistory()
                 }
                 val activeCatalogSource = state.sources.firstOrNull { it.id == state.selectedCatalogSourceId }
                 val canNavigateUpFolder = !state.playerOpen &&
+                    !state.facetOpen &&
                     !state.detailOpen &&
                     !state.historyOpen &&
                     state.activeTab == V1MainTab.CATALOG &&
@@ -112,6 +116,16 @@ internal fun DualTrackApp(
                     state.catalogFolderPath != activeCatalogSource.rootPath
                 BackHandler(enabled = canNavigateUpFolder) {
                     viewModel.navigateUpAlistFolder()
+                }
+                BackHandler(
+                    enabled = !state.playerOpen &&
+                        !state.facetOpen &&
+                        !state.detailOpen &&
+                        !state.historyOpen &&
+                        !canNavigateUpFolder &&
+                        state.activeTab != V1MainTab.CATALOG,
+                ) {
+                    viewModel.selectTab(V1MainTab.CATALOG)
                 }
 
                 // Base 4-Tab Shell (Direct Entry, Pure Local Dual-Track)
