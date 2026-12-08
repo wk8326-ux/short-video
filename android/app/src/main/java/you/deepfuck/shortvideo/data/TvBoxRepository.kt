@@ -305,14 +305,24 @@ class TvBoxRepository(
             ?: throw TvBoxPlaybackException("所选播放线路不存在")
         val episode = line.episodes.firstOrNull { it.id == episodeId }
             ?: throw TvBoxPlaybackException("线路「${line.name}」中没有所选剧集")
-        val resolved = when (site.type) {
+        var resolved = when (site.type) {
             3 -> spiders.player(site, line.name, episode.url)
             4 -> resolveT4Playback(site, line.name, episode.url)
             else -> null
         }
-        val rawUrl = resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url
+        val playUrlPrefix = resolved?.optString("playUrl")
+            ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            .orEmpty()
+        var rawUrl = (playUrlPrefix + (resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url)).trim()
         val parse = resolved?.optInt("parse", 0) ?: 0
-        if (parse != 0) throw TvBoxPlaybackException("此线路需要网页嗅探，暂无法直接播放，请切换线路")
+        val looksLikeHtmlPage = rawUrl.substringBefore('?').substringBefore('#')
+            .let { it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true) }
+        if (parse != 0 || (resolved == null && looksLikeHtmlPage)) {
+            rawUrl.toHttpUrlOrNull()
+                ?: throw TvBoxPlaybackException("剧集「${episode.name}」返回了无效的网页解析地址，请切换线路")
+            resolved = spiders.sniff(rawUrl, tvBoxHeaders(resolved?.opt("header")))
+            rawUrl = resolved?.optString("url")?.trim().orEmpty()
+        }
         val url = rawUrl.toHttpUrlOrNull() ?: run {
             val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]{0,23}:").find(rawUrl)?.value?.removeSuffix(":") ?: "无协议"
             throw TvBoxPlaybackException("剧集「${episode.name}」未解析成视频地址（${if (site.type == 3) "爬虫返回" else "片源返回"}：$scheme），请重试或切换线路")

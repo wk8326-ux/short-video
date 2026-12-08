@@ -25,6 +25,8 @@ import org.json.JSONObject
 interface TvBoxSpiderTransport : Closeable {
     fun request(site: TvBoxSite, params: Map<String, String>): String
     fun player(site: TvBoxSite, flag: String, id: String): JSONObject
+    fun sniff(url: String, headers: Map<String, String>): JSONObject =
+        throw TvBoxPlaybackException("此线路需要网页嗅探，暂无法直接播放，请切换线路")
     fun cancel()
     fun clearCache() { cancel() }
 }
@@ -186,6 +188,9 @@ internal class TvBoxSpiderRuntime(context: Context) : TvBoxSpiderTransport {
             override fun proxy(params: Map<String, String>): TvBoxLocalProxy.Response = jarProxy.proxy(params)
         }
     }
+
+    override fun sniff(url: String, headers: Map<String, String>): JSONObject =
+        sniffer.resolve(url, headers)
 
     override fun cancel() {
         assets.cancel()
