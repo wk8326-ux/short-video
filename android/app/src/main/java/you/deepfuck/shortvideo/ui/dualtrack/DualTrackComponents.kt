@@ -172,7 +172,7 @@ internal fun PosterCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick),
+            .bounceClickable(pressedScale = 0.96f, onClick = onClick),
     ) {
         Box(
             modifier = Modifier

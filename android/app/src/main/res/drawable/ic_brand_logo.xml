@@ -4,33 +4,12 @@
     android:height="32dp"
     android:viewportWidth="512"
     android:viewportHeight="512">
-    <path android:pathData="M0,0h512v512h-512z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:type="radial"
-                android:centerX="256"
-                android:centerY="54"
-                android:gradientRadius="460">
-                <item android:offset="0.0" android:color="#FF1E2840"/>
-                <item android:offset="0.55" android:color="#FF0D121F"/>
-                <item android:offset="1.0" android:color="#FF06080E"/>
-            </gradient>
-        </aapt:attr>
-    </path>
-    <path android:pathData="M0,0h512v512h-512z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:type="radial"
-                android:centerX="252"
-                android:centerY="256"
-                android:gradientRadius="195">
-                <item android:offset="0.0" android:color="#384285F4"/>
-                <item android:offset="0.65" android:color="#1034A853"/>
-                <item android:offset="1.0" android:color="#001D4ED8"/>
-            </gradient>
-        </aapt:attr>
-    </path>
-    <group>
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="1.18"
+        android:scaleY="1.18"
+        android:translateX="-22">
         <clip-path android:pathData="M 353.93 204.00 Q 444.00 256.00 353.93 308.00 L 237.07 375.47 Q 147.00 427.47 147.00 323.47 L 147.00 188.53 Q 147.00 84.53 237.07 136.53 Z"/>
         <path android:pathData="M 195.00 344.33 L 195.00 167.67 L 223.00 183.83 L 223.00 328.17 Z">
             <aapt:attr name="android:fillColor">

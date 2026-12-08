@@ -60,6 +60,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import you.deepfuck.shortvideo.R
 import androidx.compose.runtime.Composable
@@ -128,6 +133,16 @@ internal fun CatalogScreen(
     var sourceMenuExpanded by remember { mutableStateOf(false) }
     var channelMenuExpanded by remember { mutableStateOf(false) }
     var filterSheetOpen by remember { mutableStateOf(false) }
+    var logoRotationTarget by remember { mutableFloatStateOf(0f) }
+    val logoRotation by animateFloatAsState(
+        targetValue = logoRotationTarget,
+        animationSpec = tween(
+            durationMillis = DualTrackMotion.LOGO_TURN_DURATION_MS,
+            easing = DualTrackMotion.LogoPowerEasing,
+        ),
+        label = "brand_logo_rotation",
+    )
+    val maxChannelMenuHeight = (LocalConfiguration.current.screenHeightDp * 0.68f).dp
 
     val uniqueCategories = remember(categoryItems) {
         categoryItems.distinctBy { "${it.id}:${it.name}" }
@@ -173,15 +188,15 @@ internal fun CatalogScreen(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { sourceMenuExpanded = true },
+                        .bounceClickable(pressedScale = 0.90f, haptic = true) { sourceMenuExpanded = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.ic_brand_logo),
                         contentDescription = "切换片源",
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(9.dp)),
+                            .size(30.dp)
+                            .graphicsLayer { rotationZ = logoRotation },
                     )
                 }
 
@@ -212,6 +227,7 @@ internal fun CatalogScreen(
                         },
                         onClick = {
                             sourceMenuExpanded = false
+                            if (activeSource != null) logoRotationTarget += 120f
                             onSelectSource(null)
                         },
                     )
@@ -275,6 +291,7 @@ internal fun CatalogScreen(
                             },
                             onClick = {
                                 sourceMenuExpanded = false
+                                if (activeSource?.id != src.id) logoRotationTarget += 120f
                                 onSelectSource(src.id)
                             },
                         )
@@ -314,7 +331,7 @@ internal fun CatalogScreen(
                     onDismissRequest = { channelMenuExpanded = false },
                     modifier = Modifier
                         .background(colors.bgCard)
-                        .heightIn(max = 360.dp),
+                        .heightIn(max = maxChannelMenuHeight),
                 ) {
                     uniqueCategories.forEach { category ->
                         val active = category.id == selectedCategoryId && category.name == selectedCategory
@@ -548,18 +565,7 @@ internal fun CatalogScreen(
 
             if (loading && items.isEmpty() && folders.isEmpty()) {
                 item(span = { GridItemSpan(3) }) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(26.dp),
-                            color = colors.accent,
-                            strokeWidth = 2.dp,
-                        )
-                    }
+                    HomeSkeletonOverlay()
                 }
             } else if (!error.isNullOrBlank() && items.isEmpty() && folders.isEmpty()) {
                 item(span = { GridItemSpan(3) }) {

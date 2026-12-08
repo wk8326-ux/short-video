@@ -1,6 +1,13 @@
 package you.deepfuck.shortvideo.ui.dualtrack
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -284,8 +291,12 @@ internal fun DualTrackApp(
                     }
                 }
 
-                // Detail Fullscreen Subview
-                if (state.detailOpen) {
+                // Detail Fullscreen Subview (smooth right-push spring slide + fade)
+                AnimatedVisibility(
+                    visible = state.detailOpen,
+                    enter = slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180)),
+                    exit = slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150)),
+                ) {
                     val activeRoute = state.detail?.routes?.firstOrNull { it.routeId == state.selectedRouteId }
                         ?: state.detail?.routes?.firstOrNull()
                     val detailItem = state.detail?.item
@@ -320,8 +331,12 @@ internal fun DualTrackApp(
                     }
                 }
 
-                // Related Media by Tag / Actor Subview
-                if (state.facetOpen) {
+                // Related Media by Tag / Actor Subview (smooth right-push slide + fade)
+                AnimatedVisibility(
+                    visible = state.facetOpen,
+                    enter = slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180)),
+                    exit = slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150)),
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()

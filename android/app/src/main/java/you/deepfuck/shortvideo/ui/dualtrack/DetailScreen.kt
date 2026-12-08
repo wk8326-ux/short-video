@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -359,6 +360,11 @@ internal fun DetailScreen(
                             }
                         }
 
+                        val favIconScale by animateFloatAsState(
+                            targetValue = if (isFavorite) 1.12f else 1f,
+                            animationSpec = DualTrackMotion.MicroBounceSpring,
+                            label = "fav_icon_pop",
+                        )
                         Box(
                             modifier = Modifier
                                 .size(42.dp)
@@ -369,14 +375,19 @@ internal fun DetailScreen(
                                     if (isFavorite) colors.accentBorder else colors.borderSubtle,
                                     RoundedCornerShape(8.dp),
                                 )
-                                .clickable(onClick = onToggleFavorite),
+                                .bounceClickable(pressedScale = 0.90f, haptic = true, onClick = onToggleFavorite),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = if (isFavorite) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                                 contentDescription = if (isFavorite) "取消收藏" else "加入收藏",
                                 tint = if (isFavorite) colors.accent else colors.textPrimary,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        scaleX = favIconScale
+                                        scaleY = favIconScale
+                                    },
                             )
                         }
                     }

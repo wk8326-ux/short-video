@@ -7,7 +7,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -117,32 +122,47 @@ internal fun SettingsScreen(
             )
         }
 
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp)
+                .height(40.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.bgPanel)
                 .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            listOf("片源管理 (${sources.size})", "通用设置").forEachIndexed { idx, label ->
-                val selected = activeSettingsTab == idx
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(if (selected) colors.bgCard else androidx.compose.ui.graphics.Color.Transparent)
-                        .clickable { activeSettingsTab = idx }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = label,
-                        color = if (selected) colors.textPrimary else colors.textSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    )
+            val segWidth = maxWidth / 2
+            val sliderOffset by animateDpAsState(
+                targetValue = if (activeSettingsTab == 0) 0.dp else segWidth,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+                label = "settings_seg_slider",
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = sliderOffset)
+                    .width(segWidth)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(colors.bgCard),
+            )
+            Row(modifier = Modifier.fillMaxSize()) {
+                listOf("片源管理 (${sources.size})", "通用设置").forEachIndexed { idx, label ->
+                    val selected = activeSettingsTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(7.dp))
+                            .clickable { activeSettingsTab = idx },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) colors.textPrimary else colors.textSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }

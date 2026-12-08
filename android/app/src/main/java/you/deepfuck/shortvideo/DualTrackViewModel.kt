@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import you.deepfuck.shortvideo.data.ApiException
 import you.deepfuck.shortvideo.data.AppUpdateInfo
@@ -443,10 +444,25 @@ class DualTrackViewModel internal constructor(
         if (s.selectedCatalogSourceId != null && effectiveSourceId == null) {
             preferences.dualTrackSelectedSourceId = null
         }
+        val isDefaultHomeView = s.selectedCategory == "全部" &&
+            s.selectedCategoryId.isBlank() &&
+            s.catalogFolderPath.isNullOrBlank() &&
+            s.sortMode == V1SortMode.HOT &&
+            s.qualityFilter == V1QualityFilter.ALL
+        val snapshotKey = effectiveSourceId ?: "__all__"
+        val cachedHome = if (isDefaultHomeView && s.catalogItems.isEmpty()) {
+            readHomeSnapshotPayload(snapshotKey)
+        } else {
+            null
+        }
         exploreJob = viewModelScope.launch {
             mutableState.update {
                 it.copy(
                     selectedCatalogSourceId = effectiveSourceId,
+                    categoryItems = cachedHome?.categoryItems ?: it.categoryItems,
+                    categories = cachedHome?.categories ?: it.categories,
+                    heroItems = cachedHome?.hero ?: it.heroItems,
+                    catalogItems = cachedHome?.items ?: it.catalogItems,
                     catalogLoading = true,
                     catalogLoadingMore = false,
                     catalogError = null,
@@ -464,6 +480,11 @@ class DualTrackViewModel internal constructor(
                         folderPath = s.catalogFolderPath,
                         page = 1,
                     )
+                }
+                if (isDefaultHomeView && res.items.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        saveHomeSnapshotPayload(snapshotKey, res.categoryItems, res.hero, res.items)
+                    }
                 }
                 mutableState.update {
                     it.copy(
@@ -491,6 +512,63 @@ class DualTrackViewModel internal constructor(
                     )
                 }
             }
+        }
+    }
+
+    private data class HomeSnapshotPayload(
+        val categoryItems: List<V1CatalogCategory>,
+        val categories: List<String>,
+        val hero: List<V1MediaItem>,
+        val items: List<V1MediaItem>,
+    )
+
+    private fun readHomeSnapshotPayload(sourceKey: String): HomeSnapshotPayload? = runCatching {
+        val raw = preferences.readHomeSnapshot(sourceKey) ?: return null
+        val obj = JSONObject(raw)
+        val catsArr = obj.optJSONArray("categories") ?: JSONArray()
+        val catItems = buildList {
+            for (i in 0 until catsArr.length()) {
+                catsArr.optJSONObject(i)?.let { c ->
+                    val name = c.optString("name").trim()
+                    if (name.isNotEmpty()) add(V1CatalogCategory(id = c.optString("id"), name = name))
+                }
+            }
+        }
+        val heroArr = obj.optJSONArray("hero") ?: JSONArray()
+        val hero = buildList {
+            for (i in 0 until heroArr.length()) {
+                heroArr.optJSONObject(i)?.let { add(V1MediaItem.fromJson(it)) }
+            }
+        }
+        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+        val items = buildList {
+            for (i in 0 until itemsArr.length()) {
+                itemsArr.optJSONObject(i)?.let { add(V1MediaItem.fromJson(it)) }
+            }
+        }
+        if (items.isEmpty()) null else HomeSnapshotPayload(catItems, catItems.map { it.name }, hero, items)
+    }.getOrNull()
+
+    private fun saveHomeSnapshotPayload(sourceKey: String, categoryItems: List<V1CatalogCategory>, hero: List<V1MediaItem>, items: List<V1MediaItem>) {
+        runCatching {
+            val payload = JSONObject()
+                .put(
+                    "categories",
+                    JSONArray().apply {
+                        categoryItems.take(24).forEach { c ->
+                            put(JSONObject().put("id", c.id).put("name", c.name))
+                        }
+                    },
+                )
+                .put(
+                    "hero",
+                    JSONArray().apply { hero.take(5).forEach { put(it.toJson()) } },
+                )
+                .put(
+                    "items",
+                    JSONArray().apply { items.take(24).forEach { put(it.toJson()) } },
+                )
+            preferences.writeHomeSnapshot(sourceKey, payload.toString())
         }
     }
 
@@ -1503,6 +1581,7 @@ class DualTrackViewModel internal constructor(
 
     @OptIn(ExperimentalCoilApi::class)
     fun clearLocalCaches() {
+        preferences.clearHomeSnapshots()
         viewModelScope.launch(Dispatchers.IO) {
             engine.clearCaches()
             playback.clearDiskCache()
