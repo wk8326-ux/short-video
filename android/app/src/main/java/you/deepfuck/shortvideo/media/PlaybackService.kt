@@ -18,7 +18,7 @@ class PlaybackService : MediaSessionService() {
             val openApp = PendingIntent.getActivity(
                 this,
                 0,
-                Intent(this, you.deepfuck.shortvideo.MainActivity::class.java).apply {
+                Intent(this, you.deepfuck.shortvideo.TvBoxActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

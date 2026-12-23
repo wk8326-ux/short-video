@@ -155,11 +155,23 @@ internal fun CatalogScreen(
     val maxChannelMenuHeight = (LocalConfiguration.current.screenHeightDp * 0.68f).dp
 
     val uniqueCategories = remember(categoryItems) {
-        categoryItems.distinctBy { "${it.id}:${it.name}" }
+        val seenKeys = mutableSetOf<String>()
+        categoryItems.filter { cat ->
+            val trimmed = cat.name.trim()
+            if (trimmed.isEmpty()) return@filter false
+            if (trimmed == "全部") {
+                seenKeys.add("全部")
+            } else {
+                seenKeys.add("${cat.id}:$trimmed")
+            }
+        }
     }
     val categoryRowState = rememberLazyListState()
     LaunchedEffect(selectedCategoryId, selectedCategory, uniqueCategories) {
-        val idx = uniqueCategories.indexOfFirst { it.id == selectedCategoryId && it.name == selectedCategory }
+        val idx = uniqueCategories.indexOfFirst {
+            (it.name == "全部" && selectedCategory == "全部") ||
+                (it.id == selectedCategoryId && it.name == selectedCategory)
+        }
         if (idx >= 0) {
             categoryRowState.animateScrollToItem(idx)
         }
@@ -346,7 +358,8 @@ internal fun CatalogScreen(
                         .heightIn(max = maxChannelMenuHeight),
                 ) {
                     uniqueCategories.forEach { category ->
-                        val active = category.id == selectedCategoryId && category.name == selectedCategory
+                        val active = (category.name == "全部" && selectedCategory == "全部") ||
+                            (category.id == selectedCategoryId && category.name == selectedCategory)
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -449,7 +462,8 @@ internal fun CatalogScreen(
                                 uniqueCategories,
                                 key = { "${it.id}:${it.name}" },
                             ) { category ->
-                                val active = category.id == selectedCategoryId && category.name == selectedCategory
+                                val active = (category.name == "全部" && selectedCategory == "全部") ||
+                                    (category.id == selectedCategoryId && category.name == selectedCategory)
                                 Column(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
@@ -612,11 +626,21 @@ internal fun CatalogScreen(
                     )
                 }
             } else if (items.isEmpty() && folders.isEmpty()) {
+                val emptyTitle = when {
+                    enabledSources.isEmpty() -> "尚未启用片源"
+                    activeSource != null -> "当前栏目暂无影片"
+                    else -> "暂无可展示影片"
+                }
+                val emptySubtitle = when {
+                    enabledSources.isEmpty() -> "请前往「设置」添加并启用 AList、Emby 或 TVBox 片源。"
+                    activeSource != null -> "「${activeSource.name} · ${selectedCategory.ifBlank { "全部" }}」返回了 0 部影片，可能是片源接口暂不可用或筛选条件过严。"
+                    else -> "当前已启用的片源在该栏目下未返回影片，可尝试刷新片库或切换筛选条件。"
+                }
                 item(span = { GridItemSpan(3) }) {
                     EmptyStateView(
                         icon = Icons.Outlined.Movie,
-                        title = "暂无可展示影片",
-                        subtitle = "请在设置中添加并启用 AList 或 TVBox 片源，或切换筛选条件。",
+                        title = emptyTitle,
+                        subtitle = emptySubtitle,
                         actionLabel = "刷新片库",
                         onAction = onRefresh,
                     )
