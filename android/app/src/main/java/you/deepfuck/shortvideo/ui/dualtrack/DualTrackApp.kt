@@ -85,6 +85,7 @@ internal fun DualTrackApp(
     var backupExportJson by remember { mutableStateOf("") }
     var runtimeLogsText by remember { mutableStateOf("") }
     var inAppMiniPlayer by remember { mutableStateOf(false) }
+    var showBrandSplash by remember { mutableStateOf(!BrandSplashSession.hasPlayedThisProcess) }
 
     LaunchedEffect(state.playerOpen, pipMode) {
         if (!state.playerOpen || pipMode) {
@@ -184,6 +185,8 @@ internal fun DualTrackApp(
                                 onRefresh = viewModel::loadExplore,
                                 onLoadMore = viewModel::loadMoreExplore,
                                 onOpenDetail = { viewModel.openDetail(it) },
+                                randomPlayLoading = state.randomPlayLoading,
+                                onPlayRandom = viewModel::playRandomFromCurrentCatalog,
                             )
                             V1MainTab.FAVORITES -> FavoritesScreen(
                                 favorites = state.favorites,
@@ -627,6 +630,13 @@ internal fun DualTrackApp(
                             fontWeight = FontWeight.Medium,
                         )
                     }
+                }
+
+                // Cold-Start Brand Motion Splash (3.5s, tap anywhere to skip)
+                if (showBrandSplash) {
+                    BrandSplashOverlay(
+                        onFinished = { showBrandSplash = false },
+                    )
                 }
             }
         }

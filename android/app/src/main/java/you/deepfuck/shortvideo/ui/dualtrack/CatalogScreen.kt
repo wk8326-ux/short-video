@@ -65,8 +65,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.painterResource
-import you.deepfuck.shortvideo.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -134,6 +132,8 @@ internal fun CatalogScreen(
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onOpenDetail: (V1MediaItem) -> Unit,
+    randomPlayLoading: Boolean = false,
+    onPlayRandom: () -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
     val enabledSources = remember(sources) { sources.filter { it.enabled } }
@@ -184,16 +184,14 @@ internal fun CatalogScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Minimalist Top Header: Left Brand Logo (Source Dropdown) + Right 4-Square Icon (Channel Dropdown)
-        Row(
+        // Minimalist Top Header: Left e· Brand Logo (Source Dropdown) + Center F░░K (Random Quick-Play) + Right 4-Square Icon (Channel Dropdown)
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
                 .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Box {
+            Box(modifier = Modifier.align(Alignment.CenterStart)) {
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -201,11 +199,9 @@ internal fun CatalogScreen(
                         .bounceClickable(pressedScale = 0.90f, haptic = true) { sourceMenuExpanded = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_brand_logo),
-                        contentDescription = "切换片源",
+                    BrandEDotLogo(
                         modifier = Modifier
-                            .size(30.dp)
+                            .size(26.dp)
                             .graphicsLayer { rotationZ = logoRotation },
                     )
                 }
@@ -237,7 +233,7 @@ internal fun CatalogScreen(
                         },
                         onClick = {
                             sourceMenuExpanded = false
-                            if (activeSource != null) logoRotationTarget += 120f
+                            if (activeSource != null) logoRotationTarget += 360f
                             onSelectSource(null)
                         },
                     )
@@ -301,7 +297,7 @@ internal fun CatalogScreen(
                             },
                             onClick = {
                                 sourceMenuExpanded = false
-                                if (activeSource?.id != src.id) logoRotationTarget += 120f
+                                if (activeSource?.id != src.id) logoRotationTarget += 360f
                                 onSelectSource(src.id)
                             },
                         )
@@ -309,7 +305,13 @@ internal fun CatalogScreen(
                 }
             }
 
-            Box {
+            BrandFuckQuickPlayBadge(
+                loading = randomPlayLoading,
+                onClick = onPlayRandom,
+                modifier = Modifier.align(Alignment.Center),
+            )
+
+            Box(modifier = Modifier.align(Alignment.CenterEnd)) {
                 val channelActive = selectedCategory != "全部" && selectedCategory.isNotBlank()
                 Box(
                     modifier = Modifier

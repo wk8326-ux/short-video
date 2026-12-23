@@ -141,6 +141,7 @@ data class DualTrackUiState(
     val subtitleTracks: List<V1SubtitleTrack> = emptyList(),
     val cloudMultiRangeEnabled: Boolean = false,
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
+    val randomPlayLoading: Boolean = false,
     val toastMessage: String? = null,
 )
 
@@ -206,6 +207,7 @@ class DualTrackViewModel internal constructor(
     private var loadMoreJob: Job? = null
     private var searchJob: Job? = null
     private var detailJob: Job? = null
+    private var randomPlayJob: Job? = null
     private var facetJob: Job? = null
     private var prewarmKey: String? = null
     private var prewarmDeferred: Deferred<V1PlayInfo?>? = null
@@ -222,6 +224,7 @@ class DualTrackViewModel internal constructor(
     private var lastHandledPlaybackError: String? = null
     private var lastHistorySyncMs = 0L
     private var pendingResumePositionMs = 0L
+    private var lastRandomPickedId: String? = null
 
     init {
         observePlaybackSnapshot()
@@ -774,10 +777,73 @@ class DualTrackViewModel internal constructor(
         }
     }
 
+    fun playRandomFromCurrentCatalog() {
+        val stateNow = mutableState.value
+        if (stateNow.randomPlayLoading) return
+        val pool = (stateNow.catalogItems + stateNow.heroItems)
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+        if (pool.isEmpty()) {
+            showToast(if (stateNow.catalogLoading) "当前栏目正在加载，请稍候" else "当前栏目暂无可播影片")
+            return
+        }
+        val candidates = if (pool.size > 1 && lastRandomPickedId != null) {
+            pool.filter { it.id != lastRandomPickedId }.ifEmpty { pool }
+        } else {
+            pool
+        }
+        val picked = candidates.random()
+        lastRandomPickedId = picked.id
+
+        randomPlayJob?.cancel()
+        detailJob?.cancel()
+        mutableState.update { it.copy(randomPlayLoading = true) }
+        randomPlayJob = viewModelScope.launch {
+            try {
+                val detail = withContext(Dispatchers.IO) {
+                    engine.detail(picked.id, fallbackItem = picked)
+                }
+                val historyRec = mutableState.value.history.firstOrNull { it.itemId == picked.id }
+                val routeId = resolvePreferredRouteId(
+                    routes = detail.routes,
+                    savedRouteId = historyRec?.routeId ?: preferences.dualTrackSelectedRoute(picked.id),
+                )
+                if (routeId == null) {
+                    mutableState.update { it.copy(randomPlayLoading = false) }
+                    showToast("随机影片暂无可用播放线路")
+                    return@launch
+                }
+                mutableState.update {
+                    it.copy(
+                        detail = detail,
+                        detailOpen = false,
+                        detailLoading = false,
+                        detailError = null,
+                        selectedRouteId = routeId,
+                        randomPlayLoading = false,
+                    )
+                }
+                startPlayback(
+                    episode = historyRec?.episode ?: 1,
+                    startPositionMs = ((historyRec?.positionSec ?: 0.0) * 1000.0).toLong(),
+                    routeId = routeId,
+                )
+            } catch (error: CancellationException) {
+                mutableState.update { it.copy(randomPlayLoading = false) }
+                throw error
+            } catch (error: Throwable) {
+                mutableState.update { it.copy(randomPlayLoading = false) }
+                showToast(error.message?.takeIf { it.isNotBlank() } ?: "随机开播失败，请重试")
+            }
+        }
+    }
+
     fun openDetail(item: V1MediaItem, autoPlayRecord: V1WatchHistoryRecord? = null) {
+        randomPlayJob?.cancel()
         detailJob?.cancel()
         mutableState.update {
             it.copy(
+                randomPlayLoading = false,
                 detailOpen = true,
                 detailLoading = true,
                 detailError = null,

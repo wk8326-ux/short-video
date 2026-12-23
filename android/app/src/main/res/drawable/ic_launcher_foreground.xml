@@ -1,7 +1,22 @@
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item>
-        <bitmap
-            android:gravity="fill"
-            android:src="@drawable/ic_launcher_art" />
-    </item>
-</layer-list>
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="54"
+        android:translateY="54"
+        android:scaleX="0.5625"
+        android:scaleY="0.5625">
+        <path
+            android:pathData="M 39.49,-4.50 A 39.75,39.75 0 1,0 6.56,39.20"
+            android:strokeColor="#FFF4F4F5"
+            android:strokeWidth="16.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M -8,0 A 8,8 0 1,0 8,0 A 8,8 0 1,0 -8,0 Z"
+            android:fillColor="#FFE11D48" />
+    </group>
+</vector>
