@@ -149,6 +149,7 @@ internal class TvBoxStore(context: Context) {
             val file = File(directory, "state.json")
             val state = read(file) ?: return@forEach
             state.remove("categories")
+            state.remove("categoriesSavedAt")
             state.remove("total")
             val items = state.optJSONObject("items")
             val protectedIds = listOf("favorites", "progress", "recent").flatMap { key ->
@@ -156,6 +157,21 @@ internal class TvBoxStore(context: Context) {
             }.toSet()
             items?.keys()?.asSequence()?.toList()?.filter { it !in protectedIds }?.forEach(items::remove)
             write(file, state)
+        }
+    }
+
+
+    fun clearCategoriesCache(sourceIds: Collection<String>? = null) = synchronized(lock) {
+        val directories = if (sourceIds == null) {
+            File(root, "sources").listFiles().orEmpty().toList()
+        } else {
+            sourceIds.map { File(root, "sources/${tvBoxDigest(it)}") }.filter { it.exists() }
+        }
+        directories.forEach { directory ->
+            val file = File(directory, "state.json")
+            val state = read(file) ?: return@forEach
+            val changed = state.remove("categories") != null || state.remove("categoriesSavedAt") != null
+            if (changed) write(file, state)
         }
     }
 

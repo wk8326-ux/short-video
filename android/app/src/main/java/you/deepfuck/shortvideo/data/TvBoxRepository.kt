@@ -104,6 +104,8 @@ class TvBoxRepository(
             summary = diff
             next
         }
+        val affectedIds = updated.sites.filter { it.origin == canonicalUrl }.map { it.id }
+        if (affectedIds.isNotEmpty()) store.clearCategoriesCache(affectedIds)
         return updated to summary
     }
 
@@ -157,6 +159,7 @@ class TvBoxRepository(
             }
             state
         }
+        store.clearCategoriesCache(null)
         return updated to TvBoxSubscriptionSyncSummary(
             subscriptionCount = parsedByUrl.size,
             added = totalAdded,
@@ -374,17 +377,112 @@ class TvBoxRepository(
         val total = count(response.value, "total")
         store.updateResponseState(sourceId, response.url, response.generation, response.ticket) { state ->
             state.put("categories", response.value.getJSONArray("class"))
+            state.put("categoriesSavedAt", nowMs())
             if (total >= 0) state.put("total", total)
         }
         val page = parsePage(site, null, 1, response)
         return TvBoxCatalog(summary(site, store.state(sourceId)), categories, page)
     }
 
-    fun categories(sourceId: String): List<TvBoxCategory> {
-        val state = store.state(site(sourceId).id)
-        return if (state.has("categories")) {
-            parseCategories(JSONObject().put("class", state.getJSONArray("categories")))
-        } else catalog(sourceId).categories
+    fun invalidateCategoriesCache(sourceId: String? = null) {
+        store.clearCategoriesCache(sourceId?.let(::listOf))
+    }
+
+    fun categories(sourceId: String, forceRefresh: Boolean = false): List<TvBoxCategory> {
+        val siteId = site(sourceId).id
+        val state = store.state(siteId)
+        val hasCached = state.has("categories")
+        val savedAt = state.optLong("categoriesSavedAt", 0L)
+        val isFresh = hasCached && savedAt > 0L && (nowMs() - savedAt) in 0L..CATEGORIES_TTL_MS
+        if (!forceRefresh && isFresh) {
+            return parseCategories(JSONObject().put("class", state.getJSONArray("categories")))
+        }
+        return try {
+            catalog(sourceId, forceRefresh = true).categories
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (hasCached) {
+                parseCategories(JSONObject().put("class", state.getJSONArray("categories")))
+            } else {
+                throw error
+            }
+        }
+    }
+
+    /**
+     * Direct short-video feed loader for sites marked with `layout == "feed"`.
+     * Sends `GET {api}?pg={page}&t={categoryId}&wd={query}&shuffle={shuffle}` directly without
+     * hitting `ids=` detail or `play=` resolution endpoints.
+     */
+    fun feedPage(
+        sourceId: String,
+        page: Int = 1,
+        categoryId: String = "",
+        query: String = "",
+        shuffle: String = "",
+    ): TvBoxFeedPage {
+        val safePage = page.coerceAtLeast(1)
+        val site = site(sourceId)
+        val requestEpoch = requestGeneration.get()
+        val url = site.api.toHttpUrl().newBuilder().apply {
+            listOf("ac", "pg", "t", "wd", "ids", "shuffle").forEach(::removeAllQueryParameters)
+            addQueryParameter("pg", safePage.toString())
+            categoryId.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("t", it) }
+            query.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("wd", it) }
+            shuffle.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("shuffle", it) }
+        }.build().toString()
+
+        val raw = download(url, MAX_RESPONSE_CHARS, requestEpoch)
+        ensureRequestCurrent(requestEpoch)
+        val root = try {
+            JSONObject(raw.trim().removePrefix("﻿"))
+        } catch (error: Exception) {
+            throw TvBoxProtocolException("短视频流响应不是有效 JSON", error)
+        }
+        val categories = if (root.optJSONArray("class") != null) parseCategories(root) else emptyList()
+        val resolvedPage = count(root, "page").takeIf { it > 0 } ?: safePage
+        val resolvedPageCount = count(root, "pagecount").takeIf { it > 0 } ?: resolvedPage
+        val resolvedShuffle = root.text("shuffle")
+        val listArray = root.optJSONArray("list") ?: JSONArray()
+        val items = ArrayList<TvBoxFeedItem>(listArray.length())
+        for (i in 0 until listArray.length()) {
+            val item = listArray.optJSONObject(i) ?: continue
+            val vodId = item.text("vod_id")
+            val playUrl = extractFirstFeedPlayUrl(item)
+            if (vodId.isEmpty() && playUrl.isEmpty()) continue
+            items += TvBoxFeedItem(
+                id = vodId.ifEmpty { "feed_${resolvedPage}_$i" },
+                title = item.text("vod_name").ifEmpty { "未命名视频" },
+                posterUrl = item.text("vod_pic"),
+                remarks = item.text("vod_remarks"),
+                content = item.text("vod_content"),
+                playUrl = playUrl,
+            )
+        }
+        return TvBoxFeedPage(
+            sourceId = site.id,
+            page = resolvedPage,
+            pageCount = resolvedPageCount,
+            shuffle = resolvedShuffle,
+            categories = categories,
+            items = items,
+        )
+    }
+
+    private fun extractFirstFeedPlayUrl(item: JSONObject): String {
+        val direct = item.text("play_url")
+        if (direct.isNotEmpty()) return direct
+        val raw = item.text("vod_play_url")
+        if (raw.isEmpty()) return ""
+        val firstGroup = raw.substringBefore("$$$")
+        val firstEpisode = firstGroup.substringBefore('#').trim()
+        if (firstEpisode.isEmpty()) return ""
+        if (firstEpisode.startsWith("http://", ignoreCase = true) || firstEpisode.startsWith("https://", ignoreCase = true)) {
+            return firstEpisode
+        }
+        val sep = firstEpisode.indexOf('$')
+        return if (sep >= 0) firstEpisode.substring(sep + 1).trim() else firstEpisode
     }
 
     fun categoryPage(
@@ -1024,6 +1122,7 @@ class TvBoxRepository(
 
     companion object {
         private const val CACHE_FRESH_MS = 5 * 60_000L
+        private const val CATEGORIES_TTL_MS = 15 * 60_000L
         private const val CACHE_STALE_MS = 7 * 24 * 60 * 60_000L
         private const val MAX_RESPONSE_CHARS = 16 * 1024 * 1024
         private const val MAX_CATALOG_ITEMS = 2_000

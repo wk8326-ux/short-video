@@ -91,7 +91,7 @@ class LocalDualTrackEngine(
     private val alistExploreCache = ConcurrentHashMap<String, CachedAlistGroups>()
     private val alistCategoriesCache = ConcurrentHashMap<String, CachedAlistCategories>()
     private val embyCategoriesCache = ConcurrentHashMap<String, CachedAlistCategories>()
-    private val tvBoxCategoriesCache = ConcurrentHashMap<String, List<TvBoxCategory>>()
+    private val tvBoxCategoriesCache = ConcurrentHashMap<String, CachedTvBoxCategories>()
     private val detailCache = BoundedTtlCache<String, V1MediaDetail>(maxEntries = 120, ttlMs = 15L * 60_000L, clockMs = nowMs)
 
     // ===== Source Management =====
@@ -551,9 +551,19 @@ class LocalDualTrackEngine(
         categoryId: String? = null,
         folderPath: String? = null,
         page: Int = 1,
+        forceRefresh: Boolean = false,
     ): V1ExploreResponse {
         val safePage = page.coerceAtLeast(1)
         val now = nowMs()
+        if (forceRefresh) {
+            if (!sourceId.isNullOrBlank()) {
+                tvBoxCategoriesCache.remove(sourceId)
+                tvBoxRepository.invalidateCategoriesCache(sourceId)
+            } else {
+                tvBoxCategoriesCache.clear()
+                tvBoxRepository.invalidateCategoriesCache(null)
+            }
+        }
         val healthMap = store.allHealth()
         val activeEmby = store.listEmbySources().filter {
             it.enabled && !isCircuitOpen(healthMap[it.id], now)
@@ -588,6 +598,7 @@ class LocalDualTrackEngine(
                     quality = quality,
                     limit = limit,
                     page = safePage,
+                    forceRefresh = forceRefresh,
                 )
             }
             activeAlist.firstOrNull { it.id == sourceId }?.let { src ->
@@ -679,8 +690,9 @@ class LocalDualTrackEngine(
         quality: V1QualityFilter,
         limit: Int,
         page: Int,
+        forceRefresh: Boolean = false,
     ): V1ExploreResponse {
-        val cats = runCatching { loadTvBoxCategoriesCached(site) }.getOrDefault(emptyList())
+        val cats = runCatching { loadTvBoxCategoriesCached(site, forceRefresh = forceRefresh) }.getOrDefault(emptyList())
         val catItems = buildList {
             add(V1CatalogCategory("", "全部"))
             cats.distinctBy { it.id }.forEach { add(V1CatalogCategory(it.id, it.name)) }
@@ -695,7 +707,7 @@ class LocalDualTrackEngine(
             sourceId = site.id,
             categoryId = effectiveCatId,
             page = page,
-            forceRefresh = false,
+            forceRefresh = forceRefresh,
         )
         val sourceQuality = healthMap[site.id]?.quality ?: "自动"
         val candidates = tvPage.items.map { movie ->
@@ -1732,12 +1744,35 @@ class LocalDualTrackEngine(
         return fresh
     }
 
-    private fun loadTvBoxCategoriesCached(site: TvBoxSite): List<TvBoxCategory> {
-        tvBoxCategoriesCache[site.id]?.let { return it }
-        val cats = tvBoxRepository.categories(site.id)
-        if (cats.isNotEmpty()) tvBoxCategoriesCache[site.id] = cats
+    private fun loadTvBoxCategoriesCached(
+        site: TvBoxSite,
+        forceRefresh: Boolean = false,
+    ): List<TvBoxCategory> {
+        val now = nowMs()
+        if (!forceRefresh) {
+            val cached = tvBoxCategoriesCache[site.id]
+            if (cached != null && now - cached.savedAtMs in 0..TVBOX_CATEGORIES_CACHE_MS) {
+                return cached.categories
+            }
+        }
+        val cats = tvBoxRepository.categories(site.id, forceRefresh = forceRefresh)
+        if (cats.isNotEmpty()) tvBoxCategoriesCache[site.id] = CachedTvBoxCategories(cats, now)
         return cats
     }
+
+    fun loadTvBoxFeedPage(
+        sourceId: String,
+        page: Int = 1,
+        categoryId: String = "",
+        query: String = "",
+        shuffle: String = "",
+    ): TvBoxFeedPage = tvBoxRepository.feedPage(
+        sourceId = sourceId,
+        page = page,
+        categoryId = categoryId,
+        query = query,
+        shuffle = shuffle,
+    )
 
     private fun loadAlistCategoriesCached(source: LocalAlistSource, now: Long): List<V1CatalogCategory> {
         val cached = alistCategoriesCache[source.id]
@@ -1937,6 +1972,7 @@ class LocalDualTrackEngine(
             enabled = site.enabled,
             videos = 0,
             bytes = 0L,
+            layout = site.layout,
         )
     }
 
@@ -2082,6 +2118,11 @@ class LocalDualTrackEngine(
         val savedAtMs: Long,
     )
 
+    private data class CachedTvBoxCategories(
+        val categories: List<TvBoxCategory>,
+        val savedAtMs: Long,
+    )
+
     private data class CachedPlayInfo(
         val info: V1PlayInfo,
         val fetchedAtMs: Long,
@@ -2131,7 +2172,8 @@ class LocalDualTrackEngine(
     companion object {
         private const val CIRCUIT_FAIL_THRESHOLD = 3
         private const val CIRCUIT_COOLDOWN_MS = 300_000L
-        private const val ALIST_EXPLORE_CACHE_MS = 60_000L
+        private const val TVBOX_CATEGORIES_CACHE_MS = 15L * 60_000L
+private const val ALIST_EXPLORE_CACHE_MS = 60_000L
         private const val PLAY_INFO_CACHE_TTL_MS = 120_000L
         private const val PING_BATCH_TIMEOUT_SECONDS = 12L
         private const val EXPLORE_TIMEOUT_SECONDS = 7L

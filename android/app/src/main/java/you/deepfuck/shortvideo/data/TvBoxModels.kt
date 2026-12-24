@@ -14,6 +14,7 @@ data class TvBoxSite(
     val spider: String? = null,
     val ext: String = "",
     val origin: String? = null,
+    val layout: String = "grid",
 )
 
 data class TvBoxSubscription(
@@ -112,3 +113,21 @@ class TvBoxProtocolException(message: String, cause: Throwable? = null) : IOExce
 class TvBoxHttpException(val statusCode: Int, message: String) : IOException(message)
 
 class TvBoxPlaybackException(message: String) : IllegalArgumentException(message)
+
+data class TvBoxFeedItem(
+    val id: String,
+    val title: String,
+    val posterUrl: String,
+    val remarks: String,
+    val content: String,
+    val playUrl: String,
+)
+
+data class TvBoxFeedPage(
+    val sourceId: String,
+    val page: Int,
+    val pageCount: Int,
+    val shuffle: String,
+    val categories: List<TvBoxCategory>,
+    val items: List<TvBoxFeedItem>,
+)

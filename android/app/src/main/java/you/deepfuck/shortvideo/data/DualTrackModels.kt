@@ -453,6 +453,7 @@ data class V1MediaSource(
     val host: String = "",
     val port: Int? = null,
     val username: String = "",
+    val layout: String = "grid",
 ) {
     fun toRedactedExportJson(): String = JSONObject()
         .put("version", "v1-tvbox-export")
@@ -505,6 +506,7 @@ data class V1MediaSource(
                 host = obj.optString("host", ""),
                 port = portVal,
                 username = obj.optString("username", ""),
+                layout = if (obj.optString("layout", "grid").trim().equals("feed", ignoreCase = true)) "feed" else "grid",
             )
         }
     }

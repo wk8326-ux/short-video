@@ -151,8 +151,38 @@ internal fun DualTrackApp(
                     viewModel.selectTab(V1MainTab.CATALOG)
                 }
 
+                val feedSourceActive = state.activeTab == V1MainTab.CATALOG &&
+                    activeCatalogSource?.layout == "feed"
+
                 // Base 4-Tab Shell (Direct Entry, Pure Local Dual-Track)
-                Column(
+                if (feedSourceActive && activeCatalogSource != null) {
+                    DualTrackFeedScreen(
+                        sources = state.sources,
+                        selectedSource = activeCatalogSource,
+                        feed = state.feed,
+                        player = viewModel.playback.player,
+                        snapshot = snapshot,
+                        imageLoader = viewModel.imageLoader,
+                        resolveImageUrl = viewModel::resolveImageUrl,
+                        onSelectSource = viewModel::selectCatalogSource,
+                        onExitFeed = viewModel::exitFeedToPreviousSource,
+                        onSelectCategory = viewModel::selectFeedCategory,
+                        onSearch = viewModel::searchFeed,
+                        onReloadFeed = {
+                            viewModel.loadFeed(
+                                sourceId = activeCatalogSource.id,
+                                categoryId = state.feed.selectedCategoryId,
+                                categoryName = state.feed.selectedCategoryName,
+                                query = state.feed.searchQuery,
+                            )
+                        },
+                        onLoadMore = viewModel::loadMoreFeed,
+                        onPlayItem = viewModel::playFeedItem,
+                        onTogglePlayback = viewModel::toggleFeedPlayback,
+                        onPausePlayback = viewModel::pauseFeedPlayback,
+                        onSeekTo = viewModel::seekFeedTo,
+                    )
+                } else Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding(),
@@ -184,7 +214,7 @@ internal fun DualTrackApp(
                                 onSelectSort = viewModel::selectSortMode,
                                 onToggleQuality = viewModel::toggleQualityFilter,
                                 onOpenHistory = viewModel::openHistory,
-                                onRefresh = viewModel::loadExplore,
+                                onRefresh = { viewModel.loadExplore(forceRefresh = true) },
                                 onLoadMore = viewModel::loadMoreExplore,
                                 onOpenDetail = { viewModel.openDetail(it) },
                                 randomPlayLoading = state.randomPlayLoading,

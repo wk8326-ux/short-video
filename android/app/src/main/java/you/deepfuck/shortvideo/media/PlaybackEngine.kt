@@ -89,6 +89,7 @@ data class PlayerSnapshot(
     val isEnded: Boolean = false,
     val downloadBytesPerSec: Long = 0L,
     val bufferReadyPercent: Int = -1,
+    val renderedFirstFrameMediaId: Long? = null,
 )
 
 data class PlaybackEndedEvent(
@@ -534,6 +535,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     @Volatile
     private var pendingAutoPlay: Boolean = false
     private var hasRenderedFirstReady: Boolean = false
+    private var renderedFirstFrameMediaId: Long? = null
     private var prepareStartedAtMs: Long = 0L
     private val startupMetricLock = Any()
     private var startup302Logged: Boolean = false
@@ -669,6 +671,10 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                         playbackIdentity.endedEvent()?.let { onPlaybackEnded?.invoke(it) }
                     }
                 }
+                override fun onRenderedFirstFrame() {
+                    renderedFirstFrameMediaId = currentEntry?.id
+                    publish()
+                }
                 override fun onTracksChanged(tracks: Tracks) = publish()
                 override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
 
@@ -784,6 +790,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             currentCloudAcceleration = enableCloudAcceleration
             currentUseRedirectCache = useRedirectCache
             currentEntry = entry
+            renderedFirstFrameMediaId = null
             mutableSnapshot.value = PlayerSnapshot(
                 mediaId = entry.id,
                 title = entry.title,
@@ -1102,10 +1109,15 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         seekTo(player.currentPosition + deltaMs)
     }
 
+    fun setRepeatOne(enabled: Boolean) {
+        player.repeatMode = if (enabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
     fun stop() {
         pendingAutoPlay = false
         playbackError.clear()
         currentEntry = null
+        renderedFirstFrameMediaId = null
         queueEntries.clear()
         playbackIdentity.invalidateThen {
             player.pause()
@@ -1419,6 +1431,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             isEnded = player.playbackState == Player.STATE_ENDED,
             downloadBytesPerSec = speedBps,
             bufferReadyPercent = readyPct,
+            renderedFirstFrameMediaId = renderedFirstFrameMediaId,
         )
     }
 

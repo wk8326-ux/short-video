@@ -83,6 +83,7 @@ object TvBoxConfigCodec {
                 searchable = site.optString("searchable", "1") !in setOf("0", "false"),
                 enabled = site.optBoolean("enabled", true),
                 type = type, spider = spider, ext = ext, origin = siteOrigin,
+                layout = normalizeLayout(site.optString("layout", "grid")),
             )
         }
         if (parsed.isEmpty()) {
@@ -307,6 +308,9 @@ object TvBoxConfigCodec {
         }
     }
 
+    internal fun normalizeLayout(raw: String?): String =
+        if (raw?.trim().equals("feed", ignoreCase = true)) "feed" else "grid"
+
     internal fun encode(config: TvBoxConfig): JSONObject = JSONObject()
         .put("origin", config.origin ?: JSONObject.NULL)
         .put("origins", JSONArray(config.origins))
@@ -326,7 +330,8 @@ object TvBoxConfigCodec {
                 put(JSONObject().put("key", site.key).put("name", site.name).put("type", site.type)
                     .put("api", site.api).put("searchable", if (site.searchable) 1 else 0).put("enabled", site.enabled)
                     .put("spider", site.spider ?: JSONObject.NULL).put("ext", site.ext)
-                    .put("siteOrigin", site.origin ?: JSONObject.NULL))
+                    .put("siteOrigin", site.origin ?: JSONObject.NULL)
+                    .put("layout", normalizeLayout(site.layout)))
             }
         })
 
