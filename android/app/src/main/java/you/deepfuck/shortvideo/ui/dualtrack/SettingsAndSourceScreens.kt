@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -79,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import you.deepfuck.shortvideo.BuildConfig
+import you.deepfuck.shortvideo.data.TvBoxSubscription
 import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.data.V1PreflightResult
 import you.deepfuck.shortvideo.data.V1ThemeMode
@@ -87,10 +89,16 @@ import you.deepfuck.shortvideo.data.V1ThemeMode
 internal fun SettingsScreen(
     theme: V1ThemeMode,
     sources: List<V1MediaSource>,
+    subscriptions: List<TvBoxSubscription> = emptyList(),
+    syncingSubscriptions: Boolean = false,
+    syncingSubscriptionUrls: Set<String> = emptySet(),
     busySourceIds: Set<String>,
     pingingAll: Boolean,
     onToggleTheme: () -> Unit,
     onPingAll: () -> Unit,
+    onRefreshAllSubscriptions: () -> Unit = {},
+    onRefreshSubscription: (String) -> Unit = {},
+    onRemoveSubscription: (TvBoxSubscription) -> Unit = {},
     onOpenAddSource: () -> Unit,
     onOpenEditSource: (V1MediaSource) -> Unit,
     onToggleSourceEnabled: (V1MediaSource, Boolean) -> Unit,
@@ -175,6 +183,53 @@ internal fun SettingsScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             if (activeSettingsTab == 0) {
+                if (subscriptions.isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.bgCard)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "已订阅链接 (${subscriptions.size})",
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (syncingSubscriptions) "同步中..." else "全部刷新",
+                                    color = if (syncingSubscriptions) colors.textTertiary else colors.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = !syncingSubscriptions, onClick = onRefreshAllSubscriptions)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            subscriptions.forEachIndexed { idx, sub ->
+                                if (idx > 0) HorizontalDivider(color = colors.borderSubtle)
+                                val rowSyncing = syncingSubscriptions || sub.url in syncingSubscriptionUrls
+                                SubscriptionListRow(
+                                    subscription = sub,
+                                    syncing = rowSyncing,
+                                    onRefresh = { onRefreshSubscription(sub.url) },
+                                    onDelete = { onRemoveSubscription(sub) },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Sources header + list
                 item {
                     Row(
@@ -188,7 +243,28 @@ internal fun SettingsScreen(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (subscriptions.isNotEmpty()) {
+                                IconButton(
+                                    onClick = onRefreshAllSubscriptions,
+                                    enabled = !syncingSubscriptions,
+                                ) {
+                                    if (syncingSubscriptions) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = colors.accent,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Sync,
+                                            contentDescription = "刷新订阅",
+                                            tint = colors.textPrimary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                            }
                             IconButton(onClick = onPingAll, enabled = !pingingAll) {
                                 if (pingingAll) {
                                     CircularProgressIndicator(
@@ -500,6 +576,112 @@ private fun SourceListRow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SubscriptionListRow(
+    subscription: TvBoxSubscription,
+    syncing: Boolean,
+    onRefresh: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = LocalDualTrackColors.current
+    val syncLabel = remember(subscription.lastSyncedAtMs) {
+        formatRelativeSyncTime(subscription.lastSyncedAtMs)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = subscription.name.ifBlank { subscription.url },
+                    color = colors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(colors.accentSoft)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = "${subscription.siteCount} 源",
+                        color = colors.accent,
+                        fontSize = 10.sp,
+                    )
+                }
+            }
+            Text(
+                text = "$syncLabel · ${subscription.url}",
+                color = colors.textTertiary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = onRefresh,
+                enabled = !syncing,
+                modifier = Modifier.size(32.dp),
+            ) {
+                if (syncing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Sync,
+                        contentDescription = "刷新此订阅",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDelete,
+                enabled = !syncing,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "移除订阅",
+                    tint = if (syncing) colors.textTertiary else colors.danger,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun formatRelativeSyncTime(syncedAtMs: Long): String {
+    if (syncedAtMs <= 0L) return "未同步"
+    val diffSec = ((System.currentTimeMillis() - syncedAtMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "刚刚同步"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前"
+        diffSec < 86_400L -> "${diffSec / 3600L} 小时前"
+        else -> "${diffSec / 86_400L} 天前"
     }
 }
 

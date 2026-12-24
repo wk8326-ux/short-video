@@ -91,4 +91,64 @@ class TvBoxImportTest {
         assertEquals(first.id, repository.sites().first { it.api == first.api }.id)
         assertEquals(repository.config(), TvBoxRepository(context).config())
     }
+
+    @Test fun subscriptionRefreshPerformsThreeWayDiffBypassesCacheAndProtectsManualSites() {
+        MockWebServer().use { server ->
+            server.start()
+            val subUrl = server.url("/config.json").toString()
+            val initialPayload = JSONObject().put(
+                "sites",
+                JSONArray()
+                    .put(JSONObject().put("key", "site_a").put("name", "Site A").put("type", 4).put("api", "https://a.test/v1"))
+                    .put(JSONObject().put("key", "site_b").put("name", "Site B").put("type", 4).put("api", "https://b.test/v1")),
+            ).toString()
+            server.enqueue(MockResponse().setBody(initialPayload))
+            repository.importConfig(subUrl)
+            // Add a manual site that must never be touched by subscription sync
+            repository.importConfig(config("manual_only", "https://manual.test/api"))
+
+            val siteA = repository.sites().first { it.key == "site_a" }
+            repository.setSourceEnabled(siteA.id, false)
+
+            // Remote updates site_a api+name, removes site_b, adds site_c
+            val updatedPayload = JSONObject().put(
+                "sites",
+                JSONArray()
+                    .put(JSONObject().put("key", "site_a").put("name", "Site A v2").put("type", 4).put("api", "https://a.test/v2"))
+                    .put(JSONObject().put("key", "site_c").put("name", "Site C").put("type", 4).put("api", "https://c.test/v1")),
+            ).toString()
+            server.enqueue(MockResponse().setBody(updatedPayload))
+
+            val (refreshed, summary) = repository.refreshSubscription(subUrl)
+            val firstReq = server.takeRequest()
+            val refreshReq = server.takeRequest()
+            assertEquals("no-cache", firstReq.getHeader("Cache-Control"))
+            assertEquals("no-cache", refreshReq.getHeader("Cache-Control"))
+
+            assertEquals(1, summary.added)
+            assertEquals(1, summary.updated)
+            assertEquals(1, summary.removed)
+
+            val updatedA = refreshed.sites.first { it.key == "site_a" }
+            assertEquals(siteA.id, updatedA.id)
+            assertEquals("Site A v2", updatedA.name)
+            assertEquals("https://a.test/v2", updatedA.api)
+            assertFalse(updatedA.enabled) // user toggle preserved
+            assertTrue(refreshed.sites.none { it.key == "site_b" })
+            assertTrue(refreshed.sites.any { it.key == "site_c" })
+            assertTrue(refreshed.sites.any { it.key == "manual_only" })
+
+            // Failed refresh must NOT wipe existing sites
+            server.enqueue(MockResponse().setResponseCode(500))
+            assertThrows(TvBoxHttpException::class.java) {
+                repository.refreshSubscription(subUrl)
+            }
+            assertEquals(refreshed.sites.size, repository.sites().size)
+
+            // Remove subscription keeping sites converts them to unowned manual sites
+            repository.removeSubscription(subUrl, removeSites = false)
+            assertTrue(repository.subscriptions().none { it.url == subUrl })
+            assertTrue(repository.sites().any { it.key == "site_a" && it.origin == null })
+        }
+    }
 }

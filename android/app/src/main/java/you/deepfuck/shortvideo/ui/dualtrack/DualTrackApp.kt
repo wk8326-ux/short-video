@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import you.deepfuck.shortvideo.DualTrackViewModel
+import you.deepfuck.shortvideo.data.TvBoxSubscription
 import you.deepfuck.shortvideo.data.V1MainTab
 import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.ui.AppUpdateDialog
@@ -80,6 +81,7 @@ internal fun DualTrackApp(
 
     var pendingClearHistory by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteSource by remember { mutableStateOf<V1MediaSource?>(null) }
+    var pendingDeleteSubscription by remember { mutableStateOf<TvBoxSubscription?>(null) }
     var runtimeLogsDialogOpen by remember { mutableStateOf(false) }
     var backupDialogOpen by remember { mutableStateOf(false) }
     var backupExportJson by remember { mutableStateOf("") }
@@ -213,10 +215,16 @@ internal fun DualTrackApp(
                             V1MainTab.SETTINGS -> SettingsScreen(
                                 theme = state.theme,
                                 sources = state.sources,
+                                subscriptions = state.subscriptions,
+                                syncingSubscriptions = state.syncingSubscriptions,
+                                syncingSubscriptionUrls = state.syncingSubscriptionUrls,
                                 busySourceIds = state.busySourceIds,
                                 pingingAll = state.pingingAllSources,
                                 onToggleTheme = viewModel::toggleTheme,
                                 onPingAll = viewModel::pingAllSources,
+                                onRefreshAllSubscriptions = viewModel::refreshAllSubscriptions,
+                                onRefreshSubscription = viewModel::refreshSubscription,
+                                onRemoveSubscription = { pendingDeleteSubscription = it },
                                 onOpenAddSource = viewModel::openAddSourceModal,
                                 onOpenEditSource = viewModel::openEditSourceModal,
                                 onToggleSourceEnabled = viewModel::toggleSourceEnabled,
@@ -572,6 +580,63 @@ internal fun DualTrackApp(
                             viewModel.deleteSource(target.id)
                         },
                         onDismiss = { pendingDeleteSource = null },
+                    )
+                }
+                pendingDeleteSubscription?.let { target ->
+                    AlertDialog(
+                        onDismissRequest = { pendingDeleteSubscription = null },
+                        containerColor = colors.bgCard,
+                        title = {
+                            Text(
+                                text = "移除订阅链接",
+                                color = colors.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = target.name.ifBlank { target.url },
+                                    color = colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "选择仅取消订阅追踪（已导入的 ${target.siteCount} 个片源保留为手动源），或连同该订阅下的片源一并移除。",
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        pendingDeleteSubscription = null
+                                        viewModel.removeSubscription(target.url, removeSites = false)
+                                    },
+                                ) {
+                                    Text("仅删订阅", color = colors.accent, fontSize = 12.sp)
+                                }
+                                Button(
+                                    onClick = {
+                                        pendingDeleteSubscription = null
+                                        viewModel.removeSubscription(target.url, removeSites = true)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger),
+                                ) {
+                                    Text("连同片源删除", fontSize = 12.sp)
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingDeleteSubscription = null }) {
+                                Text("取消", color = colors.textSecondary, fontSize = 12.sp)
+                            }
+                        },
                     )
                 }
 

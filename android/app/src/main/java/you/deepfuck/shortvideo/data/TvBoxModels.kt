@@ -16,12 +16,28 @@ data class TvBoxSite(
     val origin: String? = null,
 )
 
+data class TvBoxSubscription(
+    val url: String,
+    val name: String = "",
+    val lastSyncedAtMs: Long = 0L,
+    val siteCount: Int = 0,
+)
+
+data class TvBoxSubscriptionSyncSummary(
+    val subscriptionCount: Int = 0,
+    val added: Int = 0,
+    val updated: Int = 0,
+    val removed: Int = 0,
+    val failedUrls: List<String> = emptyList(),
+)
+
 data class TvBoxConfig(
     val sites: List<TvBoxSite>,
     val origin: String? = null,
     val unsupportedSites: List<String> = emptyList(),
     val origins: List<String> = listOfNotNull(origin),
     val removedSites: List<String> = emptyList(),
+    val subscriptions: List<TvBoxSubscription> = emptyList(),
 )
 
 /** Identity and metadata retained by a displayed movie independently of the evictable catalog cache. */

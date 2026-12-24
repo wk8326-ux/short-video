@@ -94,10 +94,17 @@ object TvBoxConfigCodec {
         val origins = root.optJSONArray("origins")?.let { values ->
             (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) }
         } ?: listOfNotNull(origin)
-        return TvBoxConfig(parsed, origin, (savedUnsupportedSites(root) + unsupported).distinct(), origins.distinct(),
-            root.optJSONArray("removedSites")?.let { entries ->
+        val distinctOrigins = origins.distinct()
+        return TvBoxConfig(
+            sites = parsed,
+            origin = origin,
+            unsupportedSites = (savedUnsupportedSites(root) + unsupported).distinct(),
+            origins = distinctOrigins,
+            removedSites = root.optJSONArray("removedSites")?.let { entries ->
                 (0 until entries.length()).map { entries.getString(it) }
-            }.orEmpty())
+            }.orEmpty(),
+            subscriptions = savedSubscriptions(root, parsed, distinctOrigins),
+        )
     }
 
     internal fun savedUnsupportedSites(root: JSONObject): List<String> {
@@ -105,6 +112,65 @@ object TvBoxConfigCodec {
         return (0 until entries.length()).mapNotNull { index ->
             (entries.opt(index) as? String)?.trim()?.takeIf { it.isNotEmpty() }
         }.distinct()
+    }
+
+    internal fun isHttpSubscriptionOrigin(origin: String?): Boolean {
+        val clean = origin?.trim().orEmpty()
+        return clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)
+    }
+
+    internal fun deriveSubscriptionName(url: String): String {
+        val parsed = url.trim().toHttpUrlOrNull() ?: return url.trim()
+        val hostPart = if ((parsed.scheme == "http" && parsed.port != 80) || (parsed.scheme == "https" && parsed.port != 443)) {
+            "${parsed.host}:${parsed.port}"
+        } else {
+            parsed.host
+        }
+        val lastSeg = parsed.pathSegments.lastOrNull { it.isNotBlank() }.orEmpty()
+        return if (lastSeg.isNotBlank() && !lastSeg.equals("config.json", true) && !lastSeg.equals("tvbox.json", true)) {
+            "$hostPart/$lastSeg"
+        } else {
+            hostPart
+        }
+    }
+
+    internal fun savedSubscriptions(
+        root: JSONObject,
+        sites: List<TvBoxSite>,
+        origins: List<String>,
+    ): List<TvBoxSubscription> {
+        val byUrl = linkedMapOf<String, TvBoxSubscription>()
+        val arr = root.optJSONArray("subscriptions")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (!isHttpSubscriptionOrigin(url)) continue
+                val liveCount = sites.count { it.origin == url }
+                val storedCount = obj.optInt("siteCount", liveCount).coerceAtLeast(0)
+                byUrl[url] = TvBoxSubscription(
+                    url = url,
+                    name = obj.optString("name").trim().ifBlank { deriveSubscriptionName(url) },
+                    lastSyncedAtMs = obj.optLong("lastSyncedAtMs", 0L).coerceAtLeast(0L),
+                    siteCount = if (liveCount > 0) liveCount else storedCount,
+                )
+            }
+        }
+        (origins + sites.mapNotNull { it.origin }).distinct().filter(::isHttpSubscriptionOrigin).forEach { url ->
+            val liveCount = sites.count { it.origin == url }
+            val existing = byUrl[url]
+            if (existing == null) {
+                byUrl[url] = TvBoxSubscription(
+                    url = url,
+                    name = deriveSubscriptionName(url),
+                    lastSyncedAtMs = 0L,
+                    siteCount = liveCount,
+                )
+            } else {
+                byUrl[url] = existing.copy(siteCount = liveCount)
+            }
+        }
+        return byUrl.values.toList()
     }
 
     /** Extract sub-repository URLs if a subscription is a multi-route (urls) or multi-repo (storeHouse) index. */
@@ -246,6 +312,15 @@ object TvBoxConfigCodec {
         .put("origins", JSONArray(config.origins))
         .put("removedSites", JSONArray(config.removedSites))
         .put("unsupportedSites", JSONArray(config.unsupportedSites))
+        .put("subscriptions", JSONArray().apply {
+            config.subscriptions.forEach { sub ->
+                put(JSONObject()
+                    .put("url", sub.url)
+                    .put("name", sub.name.ifBlank { deriveSubscriptionName(sub.url) })
+                    .put("lastSyncedAtMs", sub.lastSyncedAtMs)
+                    .put("siteCount", config.sites.count { it.origin == sub.url }))
+            }
+        })
         .put("sites", JSONArray().apply {
             config.sites.forEach { site ->
                 put(JSONObject().put("key", site.key).put("name", site.name).put("type", site.type)
@@ -271,10 +346,141 @@ object TvBoxConfigCodec {
                 sites[index] = site.copy(id = old.id, key = old.key, enabled = old.enabled, origin = old.origin)
             }
         }
-        return TvBoxConfig(sites, incoming.origin ?: previous.origin,
-            (previous.unsupportedSites + incoming.unsupportedSites).distinct(),
-            (previous.origins + incoming.origins).distinct(),
-            if (restoreRemoved) previous.removedSites - incoming.sites.map(::fingerprint).toSet() else previous.removedSites)
+        val mergedOrigins = (previous.origins + incoming.origins).distinct()
+        val mergedSubs = mergeSubscriptions(previous.subscriptions, incoming.subscriptions, mergedOrigins, sites)
+        return TvBoxConfig(
+            sites = sites,
+            origin = incoming.origin ?: previous.origin,
+            unsupportedSites = (previous.unsupportedSites + incoming.unsupportedSites).distinct(),
+            origins = mergedOrigins,
+            removedSites = if (restoreRemoved) previous.removedSites - incoming.sites.map(::fingerprint).toSet() else previous.removedSites,
+            subscriptions = mergedSubs,
+        )
+    }
+
+    /**
+     * 3-way diff sync scoped strictly to [subscriptionUrl]:
+     * - Matches existing sites in this subscription by key first (handles API URL updates in place),
+     *   then by fingerprint, then claims unowned legacy sites with the same key.
+     * - Preserves user enabled state, order, manual standalone sites, and other subscriptions.
+     * - Removes sites previously owned by [subscriptionUrl] that were removed remotely.
+     */
+    internal fun syncSubscription(
+        previous: TvBoxConfig,
+        incoming: TvBoxConfig,
+        subscriptionUrl: String,
+        syncedAtMs: Long,
+        restoreRemoved: Boolean = false,
+    ): Pair<TvBoxConfig, TvBoxSubscriptionSyncSummary> {
+        val canonicalSubUrl = subscriptionUrl.trim()
+        val incomingSites = incoming.sites.map { it.copy(origin = canonicalSubUrl) }
+        val removedSet = previous.removedSites.toSet()
+        val sites = previous.sites.toMutableList()
+        val matchedIds = mutableSetOf<String>()
+        var added = 0
+        var updated = 0
+
+        incomingSites.forEach { inc ->
+            val fp = fingerprint(inc)
+            if (!restoreRemoved && fp in removedSet) return@forEach
+
+            var idx = sites.indexOfFirst { it.origin == canonicalSubUrl && it.key == inc.key && it.id !in matchedIds }
+            if (idx < 0) {
+                idx = sites.indexOfFirst { fingerprint(it) == fp && it.id !in matchedIds }
+            }
+            if (idx < 0) {
+                idx = sites.indexOfFirst { it.origin == null && it.key == inc.key && it.id !in matchedIds }
+            }
+
+            if (idx >= 0) {
+                val old = sites[idx]
+                sites[idx] = inc.copy(
+                    id = old.id,
+                    enabled = old.enabled,
+                    origin = canonicalSubUrl,
+                )
+                matchedIds += old.id
+                updated += 1
+            } else {
+                sites += inc
+                matchedIds += inc.id
+                added += 1
+            }
+        }
+
+        var removed = 0
+        val iter = sites.iterator()
+        while (iter.hasNext()) {
+            val site = iter.next()
+            if (site.origin == canonicalSubUrl && site.id !in matchedIds) {
+                iter.remove()
+                removed += 1
+            }
+        }
+
+        val mergedOrigins = (previous.origins + canonicalSubUrl).distinct()
+        val subMap = linkedMapOf<String, TvBoxSubscription>()
+        previous.subscriptions.forEach { subMap[it.url] = it }
+        val existingSub = subMap[canonicalSubUrl]
+        subMap[canonicalSubUrl] = TvBoxSubscription(
+            url = canonicalSubUrl,
+            name = existingSub?.name?.takeIf { it.isNotBlank() } ?: deriveSubscriptionName(canonicalSubUrl),
+            lastSyncedAtMs = syncedAtMs,
+            siteCount = sites.count { it.origin == canonicalSubUrl },
+        )
+        val mergedSubs = mergeSubscriptions(subMap.values.toList(), emptyList(), mergedOrigins, sites)
+        val nextRemovedSites = if (restoreRemoved) {
+            previous.removedSites - incomingSites.map(::fingerprint).toSet()
+        } else {
+            previous.removedSites
+        }
+        val nextConfig = TvBoxConfig(
+            sites = sites,
+            origin = canonicalSubUrl,
+            unsupportedSites = (previous.unsupportedSites + incoming.unsupportedSites).distinct(),
+            origins = mergedOrigins,
+            removedSites = nextRemovedSites,
+            subscriptions = mergedSubs,
+        )
+        return nextConfig to TvBoxSubscriptionSyncSummary(
+            subscriptionCount = 1,
+            added = added,
+            updated = updated,
+            removed = removed,
+        )
+    }
+
+    internal fun mergeSubscriptions(
+        previous: List<TvBoxSubscription>,
+        incoming: List<TvBoxSubscription>,
+        origins: List<String>,
+        sites: List<TvBoxSite>,
+    ): List<TvBoxSubscription> {
+        val byUrl = linkedMapOf<String, TvBoxSubscription>()
+        previous.filter { isHttpSubscriptionOrigin(it.url) }.forEach { byUrl[it.url] = it }
+        incoming.filter { isHttpSubscriptionOrigin(it.url) }.forEach { inc ->
+            val old = byUrl[inc.url]
+            byUrl[inc.url] = TvBoxSubscription(
+                url = inc.url,
+                name = inc.name.ifBlank { old?.name.orEmpty().ifBlank { deriveSubscriptionName(inc.url) } },
+                lastSyncedAtMs = maxOf(old?.lastSyncedAtMs ?: 0L, inc.lastSyncedAtMs),
+                siteCount = sites.count { it.origin == inc.url },
+            )
+        }
+        origins.filter(::isHttpSubscriptionOrigin).forEach { url ->
+            val old = byUrl[url]
+            if (old == null) {
+                byUrl[url] = TvBoxSubscription(
+                    url = url,
+                    name = deriveSubscriptionName(url),
+                    lastSyncedAtMs = 0L,
+                    siteCount = sites.count { it.origin == url },
+                )
+            } else {
+                byUrl[url] = old.copy(siteCount = sites.count { it.origin == url })
+            }
+        }
+        return byUrl.values.map { sub -> sub.copy(siteCount = sites.count { it.origin == sub.url }) }
     }
 
     internal fun fingerprint(site: TvBoxSite): String = when (site.type) {

@@ -36,6 +36,8 @@ import you.deepfuck.shortvideo.data.AppUpdateUiState
 import you.deepfuck.shortvideo.data.LocalDualTrackEngine
 import you.deepfuck.shortvideo.data.MediaApi
 import you.deepfuck.shortvideo.data.PlaybackPreferences
+import you.deepfuck.shortvideo.data.TvBoxSubscription
+import you.deepfuck.shortvideo.data.TvBoxSubscriptionSyncSummary
 import you.deepfuck.shortvideo.data.V1AlistFolderTile
 import you.deepfuck.shortvideo.data.V1AspectMode
 import you.deepfuck.shortvideo.data.V1AudioTrack
@@ -110,6 +112,9 @@ data class DualTrackUiState(
     val searchError: String? = null,
     val searchFailedSources: Int = 0,
     val sources: List<V1MediaSource> = emptyList(),
+    val subscriptions: List<TvBoxSubscription> = emptyList(),
+    val syncingSubscriptions: Boolean = false,
+    val syncingSubscriptionUrls: Set<String> = emptySet(),
     val busySourceIds: Set<String> = emptySet(),
     val pingingAllSources: Boolean = false,
     val preflighting: Boolean = false,
@@ -310,6 +315,7 @@ class DualTrackViewModel internal constructor(
         refreshFavorites()
         refreshHistory()
         loadExplore()
+        silentRefreshStaleSubscriptions()
     }
 
     fun selectTab(tab: V1MainTab) {
@@ -1457,9 +1463,105 @@ class DualTrackViewModel internal constructor(
 
     fun refreshSources() {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { engine.sources() } }
-                .onSuccess { list -> mutableState.update { it.copy(sources = list) } }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    engine.sources() to engine.tvBoxSubscriptions()
+                }
+            }.onSuccess { (list, subs) ->
+                mutableState.update { it.copy(sources = list, subscriptions = subs) }
+            }
         }
+    }
+
+    private fun silentRefreshStaleSubscriptions() {
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val synced = engine.refreshStaleTvBoxSubscriptionsIfNeeded() ?: return@withContext null
+                    Triple(synced.first, synced.second, engine.tvBoxSubscriptions())
+                }
+            }.getOrNull() ?: return@launch
+            val (summary, list, subs) = result
+            applySyncedSources(list, subs)
+            if (summary.added > 0 || summary.removed > 0) {
+                loadExplore()
+            }
+        }
+    }
+
+    fun refreshAllSubscriptions() {
+        if (mutableState.value.syncingSubscriptions) return
+        viewModelScope.launch {
+            mutableState.update { it.copy(syncingSubscriptions = true) }
+            try {
+                val (summary, list, subs) = withContext(Dispatchers.IO) {
+                    val (diff, refreshedSources) = engine.refreshAllTvBoxSubscriptions()
+                    Triple(diff, refreshedSources, engine.tvBoxSubscriptions())
+                }
+                applySyncedSources(list, subs)
+                mutableState.update { it.copy(syncingSubscriptions = false) }
+                showToast(formatSyncSummaryToast(summary))
+                loadExplore()
+            } catch (error: Throwable) {
+                mutableState.update { it.copy(syncingSubscriptions = false) }
+                showToast(error.message ?: "订阅刷新失败，已保留原有片源")
+            }
+        }
+    }
+
+    fun refreshSubscription(url: String) {
+        if (url in mutableState.value.syncingSubscriptionUrls || mutableState.value.syncingSubscriptions) return
+        viewModelScope.launch {
+            mutableState.update { it.copy(syncingSubscriptionUrls = it.syncingSubscriptionUrls + url) }
+            try {
+                val (summary, list, subs) = withContext(Dispatchers.IO) {
+                    val (diff, refreshedSources) = engine.refreshTvBoxSubscription(url)
+                    Triple(diff, refreshedSources, engine.tvBoxSubscriptions())
+                }
+                applySyncedSources(list, subs)
+                mutableState.update { it.copy(syncingSubscriptionUrls = it.syncingSubscriptionUrls - url) }
+                showToast(formatSyncSummaryToast(summary))
+                loadExplore()
+            } catch (error: Throwable) {
+                mutableState.update { it.copy(syncingSubscriptionUrls = it.syncingSubscriptionUrls - url) }
+                showToast(error.message ?: "订阅刷新失败，已保留原有片源")
+            }
+        }
+    }
+
+    fun removeSubscription(url: String, removeSites: Boolean) {
+        viewModelScope.launch {
+            try {
+                val (list, subs) = withContext(Dispatchers.IO) {
+                    val refreshedSources = engine.removeTvBoxSubscription(url, removeSites)
+                    refreshedSources to engine.tvBoxSubscriptions()
+                }
+                applySyncedSources(list, subs)
+                showToast(if (removeSites) "已删除订阅及关联片源" else "已移除订阅链接（片源已保留）")
+                loadExplore()
+            } catch (error: Throwable) {
+                showToast(error.message ?: "删除订阅失败")
+            }
+        }
+    }
+
+    private fun applySyncedSources(list: List<V1MediaSource>, subs: List<TvBoxSubscription>) {
+        mutableState.update { state ->
+            val selectedId = state.selectedCatalogSourceId
+            val stillValid = selectedId == null || list.any { it.id == selectedId && it.enabled }
+            if (!stillValid) preferences.dualTrackSelectedSourceId = null
+            state.copy(
+                sources = list,
+                subscriptions = subs,
+                selectedCatalogSourceId = if (stillValid) selectedId else null,
+                catalogFolderPath = if (stillValid) state.catalogFolderPath else null,
+            )
+        }
+    }
+
+    private fun formatSyncSummaryToast(summary: TvBoxSubscriptionSyncSummary): String {
+        val base = "同步完成：新增 ${summary.added}、更新 ${summary.updated}、移除 ${summary.removed}"
+        return if (summary.failedUrls.isEmpty()) base else "$base（${summary.failedUrls.size} 个订阅失败）"
     }
 
     fun pingAllSources() {
@@ -1651,10 +1753,14 @@ class DualTrackViewModel internal constructor(
         viewModelScope.launch {
             mutableState.update { it.copy(savingSource = true) }
             try {
-                val (count, list) = withContext(Dispatchers.IO) { engine.importSources(rawInput) }
+                val (count, list, subs) = withContext(Dispatchers.IO) {
+                    val (imported, refreshedSources) = engine.importSources(rawInput)
+                    Triple(imported, refreshedSources, engine.tvBoxSubscriptions())
+                }
                 mutableState.update {
                     it.copy(
                         sources = list,
+                        subscriptions = subs,
                         savingSource = false,
                         sourceModalOpen = false,
                     )
@@ -1671,8 +1777,10 @@ class DualTrackViewModel internal constructor(
     fun restoreBundledSources() {
         viewModelScope.launch {
             try {
-                val list = withContext(Dispatchers.IO) { engine.restoreBundledTvBoxSources() }
-                mutableState.update { it.copy(sources = list) }
+                val (list, subs) = withContext(Dispatchers.IO) {
+                    engine.restoreBundledTvBoxSources() to engine.tvBoxSubscriptions()
+                }
+                applySyncedSources(list, subs)
                 showToast("已恢复内置默认 TVBox 片源")
                 loadExplore()
             } catch (error: Throwable) {

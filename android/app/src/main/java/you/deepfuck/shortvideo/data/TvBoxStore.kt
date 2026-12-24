@@ -24,7 +24,14 @@ internal class TvBoxStore(context: Context) {
                 val removed = value.optJSONArray("removedSites")?.let { entries ->
                     (0 until entries.length()).map { entries.getString(it) }
                 }.orEmpty()
-                TvBoxConfig(emptyList(), origin, TvBoxConfigCodec.savedUnsupportedSites(value), origins, removed)
+                TvBoxConfig(
+                    sites = emptyList(),
+                    origin = origin,
+                    unsupportedSites = TvBoxConfigCodec.savedUnsupportedSites(value),
+                    origins = origins,
+                    removedSites = removed,
+                    subscriptions = TvBoxConfigCodec.savedSubscriptions(value, emptyList(), origins),
+                )
             }
             else TvBoxConfigCodec.decode(value.toString(), origin)
         }

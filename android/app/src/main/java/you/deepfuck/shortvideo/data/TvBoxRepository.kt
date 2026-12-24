@@ -8,6 +8,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -49,14 +50,143 @@ class TvBoxRepository(
         ensureRequestCurrent(requestEpoch)
         val parsed = decodeWithMultiRepoFallback(payload, url?.toString(), requestEpoch, depth = 0)
         ensureRequestCurrent(requestEpoch)
-        return store.updateConfig { previous -> TvBoxConfigCodec.merge(previous, parsed) }
+        return if (url != null) {
+            val canonicalUrl = url.toString()
+            val syncedAt = nowMs()
+            store.updateConfig { previous ->
+                TvBoxConfigCodec.syncSubscription(
+                    previous = previous,
+                    incoming = parsed,
+                    subscriptionUrl = canonicalUrl,
+                    syncedAtMs = syncedAt,
+                    restoreRemoved = true,
+                ).first
+            }
+        } else {
+            store.updateConfig { previous -> TvBoxConfigCodec.merge(previous, parsed) }
+        }
     }
 
     fun sites(): List<TvBoxSite> = config()?.sites.orEmpty()
 
+    fun subscriptions(): List<TvBoxSubscription> {
+        val cfg = config() ?: return emptyList()
+        return TvBoxConfigCodec.mergeSubscriptions(cfg.subscriptions, emptyList(), cfg.origins, cfg.sites)
+    }
+
     fun useBundledConfig(): TvBoxConfig {
         val text = bundledText() ?: throw TvBoxConfigException("应用未包含默认 tvbox.json 配置")
         return TvBoxConfigCodec.decode(text, "asset:tvbox.json").also(store::saveConfig)
+    }
+
+    fun refreshSubscription(
+        url: String,
+        restoreRemoved: Boolean = false,
+    ): Pair<TvBoxConfig, TvBoxSubscriptionSyncSummary> {
+        val parsedUrl = url.trim().toHttpUrlOrNull()
+            ?: throw TvBoxConfigException("无效的订阅地址：$url")
+        val canonicalUrl = parsedUrl.toString()
+        val requestEpoch = requestGeneration.get()
+        val payload = download(canonicalUrl, TvBoxConfigCodec.MAX_CONFIG_CHARS, requestEpoch)
+        ensureRequestCurrent(requestEpoch)
+        val parsed = decodeWithMultiRepoFallback(payload, canonicalUrl, requestEpoch, depth = 0)
+        ensureRequestCurrent(requestEpoch)
+        val syncedAt = nowMs()
+        var summary = TvBoxSubscriptionSyncSummary()
+        val updated = store.updateConfig { current ->
+            val (next, diff) = TvBoxConfigCodec.syncSubscription(
+                previous = current,
+                incoming = parsed,
+                subscriptionUrl = canonicalUrl,
+                syncedAtMs = syncedAt,
+                restoreRemoved = restoreRemoved,
+            )
+            summary = diff
+            next
+        }
+        return updated to summary
+    }
+
+    fun refreshAllSubscriptions(
+        restoreRemoved: Boolean = false,
+    ): Pair<TvBoxConfig, TvBoxSubscriptionSyncSummary> {
+        val urls = subscriptions().map { it.url }
+        if (urls.isEmpty()) {
+            throw TvBoxConfigException("暂无已保存的订阅链接，请先通过 URL 导入 TVBox 配置")
+        }
+        val requestEpoch = requestGeneration.get()
+        val parsedByUrl = linkedMapOf<String, TvBoxConfig>()
+        val failedUrls = mutableListOf<String>()
+        var firstError: Throwable? = null
+        urls.forEach { subUrl ->
+            ensureRequestCurrent(requestEpoch)
+            runCatching {
+                val payload = download(subUrl, TvBoxConfigCodec.MAX_CONFIG_CHARS, requestEpoch)
+                ensureRequestCurrent(requestEpoch)
+                decodeWithMultiRepoFallback(payload, subUrl, requestEpoch, depth = 0)
+            }.onSuccess { parsed ->
+                parsedByUrl[subUrl] = parsed
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                failedUrls += subUrl
+                if (firstError == null) firstError = err
+            }
+        }
+        if (parsedByUrl.isEmpty()) {
+            throw firstError ?: TvBoxConfigException("订阅刷新失败，请检查网络连接")
+        }
+        ensureRequestCurrent(requestEpoch)
+        val syncedAt = nowMs()
+        var totalAdded = 0
+        var totalUpdated = 0
+        var totalRemoved = 0
+        val updated = store.updateConfig { current ->
+            var state = current
+            parsedByUrl.forEach { (subUrl, parsed) ->
+                val (next, diff) = TvBoxConfigCodec.syncSubscription(
+                    previous = state,
+                    incoming = parsed,
+                    subscriptionUrl = subUrl,
+                    syncedAtMs = syncedAt,
+                    restoreRemoved = restoreRemoved,
+                )
+                state = next
+                totalAdded += diff.added
+                totalUpdated += diff.updated
+                totalRemoved += diff.removed
+            }
+            state
+        }
+        return updated to TvBoxSubscriptionSyncSummary(
+            subscriptionCount = parsedByUrl.size,
+            added = totalAdded,
+            updated = totalUpdated,
+            removed = totalRemoved,
+            failedUrls = failedUrls,
+        )
+    }
+
+    fun removeSubscription(url: String, removeSites: Boolean = false): TvBoxConfig {
+        val target = url.trim()
+        return store.updateConfig { current ->
+            val nextSites = if (removeSites) {
+                current.sites.filterNot { it.origin == target }
+            } else {
+                current.sites.map { site ->
+                    if (site.origin == target) site.copy(origin = null) else site
+                }
+            }
+            val nextOrigins = current.origins.filterNot { it == target }
+            val nextSubs = current.subscriptions
+                .filterNot { it.url == target }
+                .map { sub -> sub.copy(siteCount = nextSites.count { it.origin == sub.url }) }
+            current.copy(
+                sites = nextSites,
+                origin = if (current.origin == target) nextOrigins.lastOrNull() else current.origin,
+                origins = nextOrigins,
+                subscriptions = nextSubs,
+            )
+        }
     }
 
     fun refreshConfig(): TvBoxConfig {
@@ -71,12 +201,29 @@ class TvBoxRepository(
                 download(origin, TvBoxConfigCodec.MAX_CONFIG_CHARS, requestEpoch)
             }
             ensureRequestCurrent(requestEpoch)
-            TvBoxConfigCodec.decode(text, origin)
+            origin to if (origin == "asset:tvbox.json") {
+                TvBoxConfigCodec.decode(text, origin)
+            } else {
+                decodeWithMultiRepoFallback(text, origin, requestEpoch, depth = 0)
+            }
         }
         ensureRequestCurrent(requestEpoch)
-        return store.updateConfig { current -> refreshed.fold(current) { merged, next ->
-            TvBoxConfigCodec.merge(merged, next, restoreRemoved = false)
-        } }
+        val syncedAt = nowMs()
+        return store.updateConfig { current ->
+            refreshed.fold(current) { merged, (origin, next) ->
+                if (TvBoxConfigCodec.isHttpSubscriptionOrigin(origin)) {
+                    TvBoxConfigCodec.syncSubscription(
+                        previous = merged,
+                        incoming = next,
+                        subscriptionUrl = origin,
+                        syncedAtMs = syncedAt,
+                        restoreRemoved = false,
+                    ).first
+                } else {
+                    TvBoxConfigCodec.merge(merged, next, restoreRemoved = false)
+                }
+            }
+        }
     }
 
     fun removeSource(id: String) {
@@ -822,7 +969,11 @@ class TvBoxRepository(
 
     private fun download(url: String, maxChars: Int, requestEpoch: Long = requestGeneration.get()): String {
         val call = client.newCall(
-            Request.Builder().url(url).header("Accept", "application/json,text/plain,*/*")
+            Request.Builder().url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
+                .header("Accept", "application/json,text/plain,*/*")
                 .header("User-Agent", "okhttp/3.12.11").build(),
         )
         pendingCalls += call

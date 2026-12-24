@@ -331,6 +331,62 @@ class LocalDualTrackEngine(
         return newCount to sources()
     }
 
+    fun tvBoxSubscriptions(): List<TvBoxSubscription> = tvBoxRepository.subscriptions()
+
+    fun refreshAllTvBoxSubscriptions(): Pair<TvBoxSubscriptionSyncSummary, List<V1MediaSource>> {
+        val (_, summary) = tvBoxRepository.refreshAllSubscriptions(restoreRemoved = false)
+        tvBoxCategoriesCache.clear()
+        return summary to sources()
+    }
+
+    fun refreshTvBoxSubscription(url: String): Pair<TvBoxSubscriptionSyncSummary, List<V1MediaSource>> {
+        val (_, summary) = tvBoxRepository.refreshSubscription(url, restoreRemoved = false)
+        tvBoxCategoriesCache.clear()
+        return summary to sources()
+    }
+
+    fun removeTvBoxSubscription(url: String, removeSites: Boolean): List<V1MediaSource> {
+        tvBoxRepository.removeSubscription(url, removeSites)
+        tvBoxCategoriesCache.clear()
+        return sources()
+    }
+
+    fun refreshStaleTvBoxSubscriptionsIfNeeded(
+        staleThresholdMs: Long = 12L * 60 * 60_000L,
+    ): Pair<TvBoxSubscriptionSyncSummary, List<V1MediaSource>>? {
+        val now = nowMs()
+        val stale = tvBoxRepository.subscriptions().filter { sub ->
+            sub.lastSyncedAtMs <= 0L || (now - sub.lastSyncedAtMs) >= staleThresholdMs
+        }
+        if (stale.isEmpty()) return null
+        var added = 0
+        var updated = 0
+        var removed = 0
+        var synced = 0
+        val failed = mutableListOf<String>()
+        stale.forEach { sub ->
+            runCatching { tvBoxRepository.refreshSubscription(sub.url, restoreRemoved = false) }
+                .onSuccess { (_, diff) ->
+                    synced += 1
+                    added += diff.added
+                    updated += diff.updated
+                    removed += diff.removed
+                }
+                .onFailure {
+                    failed += sub.url
+                }
+        }
+        if (synced == 0) return null
+        tvBoxCategoriesCache.clear()
+        return TvBoxSubscriptionSyncSummary(
+            subscriptionCount = synced,
+            added = added,
+            updated = updated,
+            removed = removed,
+            failedUrls = failed,
+        ) to sources()
+    }
+
     fun restoreBundledTvBoxSources(): List<V1MediaSource> {
         tvBoxRepository.useBundledConfig()
         tvBoxCategoriesCache.clear()
