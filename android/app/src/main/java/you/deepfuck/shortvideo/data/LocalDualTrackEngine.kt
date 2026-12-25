@@ -126,6 +126,7 @@ class LocalDualTrackEngine(
         scheme: String = "http",
         host: String = "",
         port: Int? = null,
+        layout: String? = null,
     ): V1MediaSource {
         val normalizedProvider = provider.trim().lowercase(Locale.ROOT)
         val cleanQuality = quality.trim().ifBlank { "自动" }
@@ -136,6 +137,7 @@ class LocalDualTrackEngine(
                     name = name,
                     api = baseUrl,
                     enabled = enabled,
+                    layout = layout,
                 )
                 store.updateHealth(site.id) { it.copy(quality = cleanQuality) }
                 val health = resolveEffectiveHealth(store.getHealth(site.id), nowMs())
@@ -616,10 +618,11 @@ class LocalDualTrackEngine(
             }
         }
 
+        val wallTvBox = activeTvBox.filter { it.layout != "feed" && it.layout != "live" }
         return exploreAggregated(
             activeEmby = activeEmby,
             activeAlist = activeAlist,
-            activeTvBox = activeTvBox,
+            activeTvBox = wallTvBox,
             healthMap = healthMap,
             now = now,
             categoryName = category,
@@ -708,7 +711,11 @@ class LocalDualTrackEngine(
             categoryId = effectiveCatId,
             page = page,
             forceRefresh = forceRefresh,
+            allowStaleWhileRevalidate = TvBoxCachePolicy.ENHANCED_CACHE_ENABLED && !forceRefresh,
         )
+        if (!forceRefresh && tvPage.nextPage != null) {
+            tvBoxRepository.prefetchNextCategoryPage(site.id, effectiveCatId, tvPage.nextPage)
+        }
         val sourceQuality = healthMap[site.id]?.quality ?: "自动"
         val candidates = tvPage.items.map { movie ->
             SourceCandidate.TvBox(
@@ -957,6 +964,7 @@ class LocalDualTrackEngine(
                                 categoryId = matchedCat?.id,
                                 page = page,
                                 forceRefresh = false,
+                                allowStaleWhileRevalidate = TvBoxCachePolicy.ENHANCED_CACHE_ENABLED,
                             )
                             val sourceQuality = healthMap[site.id]?.quality ?: "自动"
                             val list = tvPage.items.map { movie ->
@@ -1079,7 +1087,9 @@ class LocalDualTrackEngine(
             emptyList()
         }
         val tvBoxTargets = if (sourceFilter == V1SourceFilter.ALL || sourceFilter == V1SourceFilter.TVBOX) {
-            tvBoxRepository.sites().filter { it.enabled && it.searchable && !isCircuitOpen(healthMap[it.id], now) }
+            tvBoxRepository.sites().filter {
+                it.enabled && it.searchable && it.layout != "feed" && it.layout != "live" && !isCircuitOpen(healthMap[it.id], now)
+            }
         } else {
             emptyList()
         }
@@ -1144,7 +1154,7 @@ class LocalDualTrackEngine(
                             onPartial(
                                 V1SearchResponse(
                                     query = cleanQuery,
-                                    items = partialAgg.map { it.item },
+                                    items = rankSearchItems(partialAgg.map { it.item }, cleanQuery),
                                     sourcesQueried = queried,
                                     sourcesCompleted = completed,
                                     sourcesFailed = failed,
@@ -1164,7 +1174,7 @@ class LocalDualTrackEngine(
         aggregated.forEach { rec -> aggregatedRecords[rec.item.id] = rec }
         return V1SearchResponse(
             query = cleanQuery,
-            items = aggregated.map { it.item },
+            items = rankSearchItems(aggregated.map { it.item }, cleanQuery),
             sourcesQueried = queried,
             sourcesCompleted = completed,
             sourcesFailed = failed,
@@ -1774,6 +1784,18 @@ class LocalDualTrackEngine(
         shuffle = shuffle,
     )
 
+    fun loadTvBoxLivePage(
+        sourceId: String,
+        page: Int = 1,
+        categoryId: String = "",
+        query: String = "",
+    ): TvBoxLivePage = tvBoxRepository.livePage(
+        sourceId = sourceId,
+        page = page,
+        categoryId = categoryId,
+        query = query,
+    )
+
     private fun loadAlistCategoriesCached(source: LocalAlistSource, now: Long): List<V1CatalogCategory> {
         val cached = alistCategoriesCache[source.id]
         if (cached != null && now - cached.savedAtMs in 0..ALIST_EXPLORE_CACHE_MS) {
@@ -2187,10 +2209,109 @@ private const val ALIST_EXPLORE_CACHE_MS = 60_000L
             .followSslRedirects(true)
             .build()
 
+        private val SEARCH_NOISE_REGEX = Regex(
+            "(?i)(?<![a-z0-9])(4k|2160p|1080p|720p|hd|bd|ts|tc|cam|remux|bluray|uhd|web-dl)(?![a-z0-9])|中字|国语|粤语|未删减|完整版|高清|蓝光|抢先版",
+        )
+
         fun normalizeTitle(raw: String): String =
             raw.lowercase(Locale.ROOT)
                 .replace(Regex("[\\s\\p{Punct}·：:（）()\\[\\]【】《》]+"), "")
                 .trim()
+
+        internal fun cleanForSearchMatch(raw: String): String =
+            normalizeTitle(raw.replace(SEARCH_NOISE_REGEX, " "))
+
+        internal fun searchRelevanceScore(item: V1MediaItem, rawQuery: String): Int {
+            val normQuery = normalizeTitle(rawQuery)
+            if (normQuery.isEmpty()) return 0
+
+            val tokens = rawQuery.trim()
+                .split(Regex("\\s+"))
+                .map(::normalizeTitle)
+                .filter { it.isNotEmpty() }
+            val normTitle = cleanForSearchMatch(item.title)
+            val rawNormTitle = normalizeTitle(item.title)
+            val normEn = cleanForSearchMatch(item.en)
+            val tagsBlob = item.tags.joinToString(" ") { normalizeTitle(it) }
+            val titleCombined = "$normTitle $normEn"
+
+            val tierScore = when {
+                normTitle == normQuery ||
+                    rawNormTitle == normQuery ||
+                    (normEn.isNotEmpty() && normEn == normQuery) -> 10_000
+
+                normTitle.startsWith(normQuery) ||
+                    rawNormTitle.startsWith(normQuery) ||
+                    (normEn.isNotEmpty() && normEn.startsWith(normQuery)) -> {
+                    val extra = when {
+                        normTitle.startsWith(normQuery) -> (normTitle.length - normQuery.length).coerceAtLeast(0)
+                        rawNormTitle.startsWith(normQuery) -> (rawNormTitle.length - normQuery.length).coerceAtLeast(0)
+                        else -> (normEn.length - normQuery.length).coerceAtLeast(0)
+                    }
+                    7_000 - (extra * 12).coerceAtMost(900)
+                }
+
+                normTitle.contains(normQuery) ||
+                    rawNormTitle.contains(normQuery) ||
+                    (normEn.isNotEmpty() && normEn.contains(normQuery)) -> {
+                    val pos = when {
+                        normTitle.contains(normQuery) -> normTitle.indexOf(normQuery)
+                        rawNormTitle.contains(normQuery) -> rawNormTitle.indexOf(normQuery)
+                        else -> normEn.indexOf(normQuery)
+                    }.coerceAtLeast(0)
+                    val extra = when {
+                        normTitle.contains(normQuery) -> (normTitle.length - normQuery.length).coerceAtLeast(0)
+                        rawNormTitle.contains(normQuery) -> (rawNormTitle.length - normQuery.length).coerceAtLeast(0)
+                        else -> (normEn.length - normQuery.length).coerceAtLeast(0)
+                    }
+                    4_500 - (pos * 15).coerceAtMost(600) - (extra * 8).coerceAtMost(700)
+                }
+
+                tokens.size >= 2 && tokens.all { token ->
+                    normTitle.contains(token) || normEn.contains(token) || tagsBlob.contains(token)
+                } -> {
+                    val extra = (normTitle.length - tokens.sumOf { it.length }).coerceAtLeast(0)
+                    3_000 - (extra * 6).coerceAtMost(500)
+                }
+
+                else -> {
+                    val queryChars = normQuery.toSet()
+                    val matchedChars = queryChars.count { ch -> titleCombined.contains(ch) }
+                    val ratio = if (queryChars.isEmpty()) 0.0 else matchedChars.toDouble() / queryChars.size.toDouble()
+                    when {
+                        ratio >= 0.5 -> (600.0 + ratio * 1_200.0).toInt()
+                        tagsBlob.contains(normQuery) || tokens.any { it.isNotEmpty() && tagsBlob.contains(it) } -> 400
+                        else -> 0
+                    }
+                }
+            }
+
+            if (tierScore == 0) return 0
+
+            val routeBonus = item.routesCount.coerceIn(0, 6) * 25
+            val directSourceBonus = if (item.sourceBadges.any {
+                    it.provider.equals("emby", ignoreCase = true) ||
+                        it.provider.equals("alist", ignoreCase = true) ||
+                        it.provider.equals("openlist", ignoreCase = true)
+                }
+            ) 60 else 0
+            val qualityBonus = if (
+                item.qualityTag.contains("4K", ignoreCase = true) ||
+                item.qualityTag.contains("2160", ignoreCase = true)
+            ) 30 else 0
+            val ratingBonus = (item.rating.coerceIn(0.0, 10.0) * 5.0).toInt()
+            return tierScore + routeBonus + directSourceBonus + qualityBonus + ratingBonus
+        }
+
+        internal fun rankSearchItems(items: List<V1MediaItem>, query: String): List<V1MediaItem> {
+            if (items.size <= 1 || normalizeTitle(query).isEmpty()) return items
+            return items.sortedWith(
+                compareByDescending<V1MediaItem> { searchRelevanceScore(it, query) }
+                    .thenByDescending { it.routesCount }
+                    .thenByDescending { it.year }
+                    .thenByDescending { it.rating },
+            )
+        }
 
         private fun inferTvBoxCategory(rawCategory: String?, title: String): String {
             val text = "${rawCategory.orEmpty()} $title"

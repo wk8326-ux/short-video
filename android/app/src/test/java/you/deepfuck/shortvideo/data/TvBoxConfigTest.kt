@@ -123,6 +123,20 @@ class TvBoxConfigTest {
         assertEquals("New title", updated.sites[0].name)
     }
 
+    @Test
+    fun liveLayoutRoundTripsThroughConfigCodec() {
+        val liveRaw = """{"sites":[
+            {"key":"swag_live_t4","name":"SWAG 纯净直播","type":4,"api":"http://192.3.193.179:18088/swag_live/","layout":"live"},
+            {"key":"short_t4","name":"短视频","type":4,"api":"http://192.3.193.179:18088/short/","layout":"feed"},
+            {"key":"grid_t4","name":"电影墙","type":4,"api":"http://192.3.193.179:18088/grid/","layout":"unknown"}
+        ]}"""
+        val decoded = TvBoxConfigCodec.decode(liveRaw)
+        assertEquals(listOf("live", "feed", "grid"), decoded.sites.map { it.layout })
+        val reEncoded = TvBoxConfigCodec.encode(decoded).toString()
+        val roundTripped = TvBoxConfigCodec.decode(reEncoded)
+        assertEquals(listOf("live", "feed", "grid"), roundTripped.sites.map { it.layout })
+    }
+
     private fun expectConfigError(action: () -> Unit): TvBoxConfigException {
         try {
             action()

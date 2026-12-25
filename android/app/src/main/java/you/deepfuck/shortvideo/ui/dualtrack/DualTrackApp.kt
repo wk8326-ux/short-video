@@ -129,7 +129,11 @@ internal fun DualTrackApp(
                     viewModel.closeHistory()
                 }
                 val activeCatalogSource = state.sources.firstOrNull { it.id == state.selectedCatalogSourceId }
+                val feedPlayerVisible = state.feed.playerOpen && state.feed.items.isNotEmpty()
+                val livePlayerVisible = state.live.playerOpen && state.live.rooms.isNotEmpty()
                 val canNavigateUpFolder = !fullPlayerVisible &&
+                    !feedPlayerVisible &&
+                    !livePlayerVisible &&
                     !state.facetOpen &&
                     !state.detailOpen &&
                     !state.historyOpen &&
@@ -142,6 +146,8 @@ internal fun DualTrackApp(
                 }
                 BackHandler(
                     enabled = !fullPlayerVisible &&
+                        !feedPlayerVisible &&
+                        !livePlayerVisible &&
                         !state.facetOpen &&
                         !state.detailOpen &&
                         !state.historyOpen &&
@@ -151,75 +157,94 @@ internal fun DualTrackApp(
                     viewModel.selectTab(V1MainTab.CATALOG)
                 }
 
-                val feedSourceActive = state.activeTab == V1MainTab.CATALOG &&
-                    activeCatalogSource?.layout == "feed"
-
                 // Base 4-Tab Shell (Direct Entry, Pure Local Dual-Track)
-                if (feedSourceActive && activeCatalogSource != null) {
-                    DualTrackFeedScreen(
-                        sources = state.sources,
-                        selectedSource = activeCatalogSource,
-                        feed = state.feed,
-                        player = viewModel.playback.player,
-                        snapshot = snapshot,
-                        imageLoader = viewModel.imageLoader,
-                        resolveImageUrl = viewModel::resolveImageUrl,
-                        onSelectSource = viewModel::selectCatalogSource,
-                        onExitFeed = viewModel::exitFeedToPreviousSource,
-                        onSelectCategory = viewModel::selectFeedCategory,
-                        onSearch = viewModel::searchFeed,
-                        onReloadFeed = {
-                            viewModel.loadFeed(
-                                sourceId = activeCatalogSource.id,
-                                categoryId = state.feed.selectedCategoryId,
-                                categoryName = state.feed.selectedCategoryName,
-                                query = state.feed.searchQuery,
-                            )
-                        },
-                        onLoadMore = viewModel::loadMoreFeed,
-                        onPlayItem = viewModel::playFeedItem,
-                        onTogglePlayback = viewModel::toggleFeedPlayback,
-                        onPausePlayback = viewModel::pauseFeedPlayback,
-                        onSeekTo = viewModel::seekFeedTo,
-                    )
-                } else Column(
+                // Both Movie Wall and Short-Video Waterfall Browser share this shell and bottom 4-Tab bar.
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding(),
                 ) {
                     Box(modifier = Modifier.weight(1f)) {
                         when (state.activeTab) {
-                            V1MainTab.CATALOG -> CatalogScreen(
-                                sources = state.sources,
-                                selectedSourceId = state.selectedCatalogSourceId,
-                                categoryItems = state.categoryItems,
-                                selectedCategory = state.selectedCategory,
-                                selectedCategoryId = state.selectedCategoryId,
-                                folders = state.catalogFolders,
-                                currentFolderPath = state.catalogFolderPath,
-                                sortMode = state.sortMode,
-                                qualityFilter = state.qualityFilter,
-                                heroItems = state.heroItems,
-                                items = state.catalogItems,
-                                loading = state.catalogLoading,
-                                loadingMore = state.catalogLoadingMore,
-                                hasMore = state.catalogHasMore,
-                                error = state.catalogError,
-                                imageLoader = viewModel.imageLoader,
-                                resolveImageUrl = viewModel::resolveImageUrl,
-                                onSelectSource = viewModel::selectCatalogSource,
-                                onSelectCategory = viewModel::selectCategory,
-                                onOpenFolder = viewModel::openAlistFolder,
-                                onNavigateUpFolder = viewModel::navigateUpAlistFolder,
-                                onSelectSort = viewModel::selectSortMode,
-                                onToggleQuality = viewModel::toggleQualityFilter,
-                                onOpenHistory = viewModel::openHistory,
-                                onRefresh = { viewModel.loadExplore(forceRefresh = true) },
-                                onLoadMore = viewModel::loadMoreExplore,
-                                onOpenDetail = { viewModel.openDetail(it) },
-                                randomPlayLoading = state.randomPlayLoading,
-                                onPlayRandom = viewModel::playRandomFromCurrentCatalog,
-                            )
+                            V1MainTab.CATALOG -> {
+                                if (activeCatalogSource?.layout == "feed") {
+                                    DualTrackFeedBrowserScreen(
+                                        sources = state.sources,
+                                        selectedSource = activeCatalogSource,
+                                        feed = state.feed,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onSelectSource = viewModel::selectCatalogSource,
+                                        onSelectCategory = viewModel::selectFeedCategory,
+                                        onSearch = viewModel::searchFeed,
+                                        onReloadFeed = {
+                                            viewModel.loadFeed(
+                                                sourceId = activeCatalogSource.id,
+                                                categoryId = state.feed.selectedCategoryId,
+                                                categoryName = state.feed.selectedCategoryName,
+                                                query = state.feed.searchQuery,
+                                            )
+                                        },
+                                        onLoadMore = viewModel::loadMoreFeed,
+                                        onOpenItem = viewModel::openFeedPlayerAt,
+                                        onPlayRandom = viewModel::playRandomFromCurrentFeed,
+                                    )
+                                } else if (activeCatalogSource?.layout == "live") {
+                                    DualTrackLiveBrowserScreen(
+                                        sources = state.sources,
+                                        selectedSource = activeCatalogSource,
+                                        live = state.live,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onSelectSource = viewModel::selectCatalogSource,
+                                        onSelectCategory = viewModel::selectLiveCategory,
+                                        onSearch = viewModel::searchLiveRooms,
+                                        onReload = {
+                                            viewModel.loadLiveRooms(
+                                                sourceId = activeCatalogSource.id,
+                                                categoryId = state.live.selectedCategoryId,
+                                                categoryName = state.live.selectedCategoryName,
+                                                query = state.live.searchQuery,
+                                            )
+                                        },
+                                        onLoadMore = viewModel::loadMoreLiveRooms,
+                                        onOpenRoom = viewModel::openLivePlayerAt,
+                                        onPlayRandom = viewModel::playRandomFromCurrentLive,
+                                    )
+                                } else {
+                                    CatalogScreen(
+                                        sources = state.sources,
+                                        selectedSourceId = state.selectedCatalogSourceId,
+                                        categoryItems = state.categoryItems,
+                                        selectedCategory = state.selectedCategory,
+                                        selectedCategoryId = state.selectedCategoryId,
+                                        folders = state.catalogFolders,
+                                        currentFolderPath = state.catalogFolderPath,
+                                        sortMode = state.sortMode,
+                                        qualityFilter = state.qualityFilter,
+                                        heroItems = state.heroItems,
+                                        items = state.catalogItems,
+                                        loading = state.catalogLoading,
+                                        loadingMore = state.catalogLoadingMore,
+                                        hasMore = state.catalogHasMore,
+                                        error = state.catalogError,
+                                        imageLoader = viewModel.imageLoader,
+                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                        onSelectSource = viewModel::selectCatalogSource,
+                                        onSelectCategory = viewModel::selectCategory,
+                                        onOpenFolder = viewModel::openAlistFolder,
+                                        onNavigateUpFolder = viewModel::navigateUpAlistFolder,
+                                        onSelectSort = viewModel::selectSortMode,
+                                        onToggleQuality = viewModel::toggleQualityFilter,
+                                        onOpenHistory = viewModel::openHistory,
+                                        onRefresh = { viewModel.loadExplore(forceRefresh = true) },
+                                        onLoadMore = viewModel::loadMoreExplore,
+                                        onOpenDetail = { viewModel.openDetail(it) },
+                                        randomPlayLoading = state.randomPlayLoading,
+                                        onPlayRandom = viewModel::playRandomFromCurrentCatalog,
+                                    )
+                                }
+                            }
                             V1MainTab.FAVORITES -> FavoritesScreen(
                                 favorites = state.favorites,
                                 imageLoader = viewModel.imageLoader,
@@ -477,6 +502,45 @@ internal fun DualTrackApp(
                             }
                         }
                     }
+                }
+
+                // Fullscreen Immersive Short-Video Feed Player Overlay (2-slot prewarmed TextureView)
+                if (feedPlayerVisible) {
+                    val feedSnapshot by viewModel.feedPool.snapshot.collectAsStateWithLifecycle()
+                    LaunchedEffect(feedPlayerVisible) {
+                        while (isActive) {
+                            viewModel.feedPool.refreshPosition()
+                            delay(250L)
+                        }
+                    }
+                    DualTrackFeedPlayerScreen(
+                        feed = state.feed,
+                        snapshot = feedSnapshot,
+                        playerForItem = viewModel.feedPool::playerForItem,
+                        firstFrameRenderedForItem = viewModel.feedPool::firstFrameRenderedForItem,
+                        imageLoader = viewModel.imageLoader,
+                        resolveImageUrl = viewModel::resolveImageUrl,
+                        onPageChanged = viewModel::onFeedPageChanged,
+                        onRetryItem = viewModel::retryFeedItem,
+                        onTogglePlayback = viewModel::toggleFeedPlayback,
+                        onPausePlayback = viewModel::pauseFeedPlayback,
+                        onSeekTo = viewModel::seekFeedTo,
+                        onSeekBy = viewModel::seekFeedBy,
+                        onCycleSpeed = viewModel::cycleFeedSpeed,
+                        onClose = viewModel::closeFeedPlayer,
+                    )
+                }
+
+                // Fullscreen Pure-Live Player Overlay (single persistent frameless WebView engine)
+                if (livePlayerVisible) {
+                    DualTrackLivePlayerScreen(
+                        live = state.live,
+                        imageLoader = viewModel.imageLoader,
+                        resolveImageUrl = viewModel::resolveImageUrl,
+                        onPageChanged = viewModel::onLivePageChanged,
+                        onRoomUnavailable = viewModel::removeUnavailableLiveRoom,
+                        onClose = viewModel::closeLivePlayer,
+                    )
                 }
 
                 // Native Media3 Video Player Subview

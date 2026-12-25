@@ -39,6 +39,7 @@ import you.deepfuck.shortvideo.data.PlaybackPreferences
 import you.deepfuck.shortvideo.data.TvBoxSubscription
 import you.deepfuck.shortvideo.data.TvBoxCategory
 import you.deepfuck.shortvideo.data.TvBoxFeedItem
+import you.deepfuck.shortvideo.data.TvBoxLiveRoom
 import you.deepfuck.shortvideo.data.TvBoxSubscriptionSyncSummary
 import you.deepfuck.shortvideo.data.V1AlistFolderTile
 import you.deepfuck.shortvideo.data.V1AspectMode
@@ -62,6 +63,7 @@ import you.deepfuck.shortvideo.data.V1SourceFilter
 import you.deepfuck.shortvideo.data.V1ThemeMode
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
 import you.deepfuck.shortvideo.logging.AppLogStore
+import you.deepfuck.shortvideo.media.FeedPlaybackPool
 import you.deepfuck.shortvideo.media.PlaybackEngine
 import you.deepfuck.shortvideo.media.PlaybackEngineProvider
 import you.deepfuck.shortvideo.update.AppUpdateWork
@@ -98,8 +100,29 @@ data class TvBoxFeedUiState(
     val error: String? = null,
     val activeItemId: String? = null,
     val activeMediaKey: Long? = null,
+    val playerOpen: Boolean = false,
+    val activeIndex: Int = 0,
+    val speed: Float = 1.0f,
 ) {
     val hasMore: Boolean get() = page < pageCount && items.isNotEmpty()
+}
+
+data class TvBoxLiveUiState(
+    val sourceId: String = "",
+    val rooms: List<TvBoxLiveRoom> = emptyList(),
+    val categories: List<TvBoxCategory> = emptyList(),
+    val selectedCategoryId: String = "",
+    val selectedCategoryName: String = "热度",
+    val searchQuery: String = "",
+    val page: Int = 1,
+    val pageCount: Int = 1,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+    val playerOpen: Boolean = false,
+    val activeIndex: Int = 0,
+) {
+    val hasMore: Boolean get() = page < pageCount && rooms.isNotEmpty()
 }
 
 data class DualTrackUiState(
@@ -169,6 +192,7 @@ data class DualTrackUiState(
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val randomPlayLoading: Boolean = false,
     val feed: TvBoxFeedUiState = TvBoxFeedUiState(),
+    val live: TvBoxLiveUiState = TvBoxLiveUiState(),
     val toastMessage: String? = null,
 )
 
@@ -203,6 +227,8 @@ class DualTrackViewModel internal constructor(
     private val preferences = PlaybackPreferences(appContext)
     val engine: LocalDualTrackEngine = injectedEngine ?: LocalDualTrackEngine(appContext)
     val playback: PlaybackEngine = PlaybackEngineProvider.get(appContext)
+    val feedPool: FeedPlaybackPool by lazy { FeedPlaybackPool(appContext) }
+    private var feedPoolInitialized = false
     val imageLoader: ImageLoader = engine.createImageLoader(appContext)
 
     private val workManager: WorkManager by lazy {
@@ -251,10 +277,27 @@ class DualTrackViewModel internal constructor(
     private var lastHandledPlaybackError: String? = null
     private var lastHistorySyncMs = 0L
     private var pendingResumePositionMs = 0L
+    private data class PreloadedRandomPick(
+        val contextKey: String,
+        val item: V1MediaItem,
+        val detail: V1MediaDetail,
+        val routeId: String,
+        val episode: Int,
+        val startPositionMs: Long,
+        val playInfo: V1PlayInfo,
+    )
+
     private var lastRandomPickedId: String? = null
+    private var randomPreloadJob: Job? = null
+    private var randomPreloadDeferred: Deferred<PreloadedRandomPick?>? = null
+    private var randomPreloadContextKey: String? = null
+    private var lastRandomFeedItemId: String? = null
+    private var preselectedRandomFeedIndex: Int = -1
     private var lastNonFeedSourceId: String? = null
     private var feedJob: Job? = null
     private var feedLoadMoreJob: Job? = null
+    private var liveJob: Job? = null
+    private var liveLoadMoreJob: Job? = null
 
     init {
         observePlaybackSnapshot()
@@ -267,11 +310,23 @@ class DualTrackViewModel internal constructor(
     override fun onCleared() {
         feedJob?.cancel()
         feedLoadMoreJob?.cancel()
+        liveJob?.cancel()
+        liveLoadMoreJob?.cancel()
+        randomPreloadJob?.cancel()
+        randomPreloadDeferred?.cancel()
         prewarmDeferred?.cancel()
         prewarmStreamJob?.cancel()
+        if (feedPoolInitialized) {
+            feedPool.release()
+        }
         playback.setRepeatOne(false)
         playback.setOnPlaybackEndedListener(null)
         super.onCleared()
+    }
+
+    private fun ensureFeedPool(): FeedPlaybackPool {
+        feedPoolInitialized = true
+        return feedPool
     }
 
     fun resolveImageUrl(rawUrl: String?, widthHint: Int = 540): String =
@@ -351,6 +406,9 @@ class DualTrackViewModel internal constructor(
         if (prevTab == V1MainTab.CATALOG && tab != V1MainTab.CATALOG && isFeedSource(mutableState.value.selectedCatalogSourceId)) {
             pauseFeedPlayback()
         }
+        if (prevTab == V1MainTab.CATALOG && tab != V1MainTab.CATALOG && mutableState.value.live.playerOpen) {
+            closeLivePlayer()
+        }
         mutableState.update { it.copy(activeTab = tab) }
         when (tab) {
             V1MainTab.CATALOG -> {
@@ -358,6 +416,10 @@ class DualTrackViewModel internal constructor(
                 if (isFeedSource(selectedId)) {
                     if (mutableState.value.feed.sourceId != selectedId || mutableState.value.feed.items.isEmpty()) {
                         loadFeed(selectedId!!)
+                    }
+                } else if (isLiveSource(selectedId)) {
+                    if (mutableState.value.live.sourceId != selectedId || mutableState.value.live.rooms.isEmpty()) {
+                        loadLiveRooms(selectedId!!)
                     }
                 } else if (mutableState.value.catalogItems.isEmpty()) {
                     loadExplore()
@@ -389,19 +451,33 @@ class DualTrackViewModel internal constructor(
         return sources.firstOrNull { it.id == sourceId }?.layout == "feed"
     }
 
+    private fun isLiveSource(
+        sourceId: String?,
+        sources: List<V1MediaSource> = mutableState.value.sources,
+    ): Boolean {
+        if (sourceId.isNullOrBlank()) return false
+        return sources.firstOrNull { it.id == sourceId }?.layout == "live"
+    }
+
     fun selectCatalogSource(sourceId: String?) {
         val normalized = sourceId?.takeIf { it.isNotBlank() }
         val prevSourceId = mutableState.value.selectedCatalogSourceId
         if (prevSourceId == normalized) return
-        if (!isFeedSource(prevSourceId)) {
+        if (!isFeedSource(prevSourceId) && !isLiveSource(prevSourceId)) {
             lastNonFeedSourceId = prevSourceId
         }
         val wasFeed = isFeedSource(prevSourceId)
         val willBeFeed = isFeedSource(normalized)
+        val wasLive = isLiveSource(prevSourceId)
+        val willBeLive = isLiveSource(normalized)
         preferences.dualTrackSelectedSourceId = normalized
         if (wasFeed) {
             exitFeedPlayback()
         }
+        if (wasLive && !willBeLive) {
+            exitLiveSource()
+        }
+        cancelRandomPreload()
         mutableState.update {
             it.copy(
                 selectedCatalogSourceId = normalized,
@@ -417,6 +493,10 @@ class DualTrackViewModel internal constructor(
             exploreJob?.cancel()
             loadMoreJob?.cancel()
             loadFeed(sourceId = normalized)
+        } else if (willBeLive && normalized != null) {
+            exploreJob?.cancel()
+            loadMoreJob?.cancel()
+            loadLiveRooms(sourceId = normalized)
         } else {
             loadExplore()
         }
@@ -424,7 +504,7 @@ class DualTrackViewModel internal constructor(
 
     fun exitFeedToPreviousSource() {
         val validFallback = lastNonFeedSourceId?.takeIf { id ->
-            mutableState.value.sources.any { it.id == id && it.enabled && it.layout != "feed" }
+            mutableState.value.sources.any { it.id == id && it.enabled && it.layout != "feed" && it.layout != "live" }
         }
         selectCatalogSource(validFallback)
     }
@@ -533,6 +613,17 @@ class DualTrackViewModel internal constructor(
             }
             return
         }
+        if (effectiveSourceId != null && isLiveSource(effectiveSourceId, s.sources)) {
+            if (forceRefresh || s.live.sourceId != effectiveSourceId || s.live.rooms.isEmpty()) {
+                loadLiveRooms(
+                    sourceId = effectiveSourceId,
+                    categoryId = if (s.live.sourceId == effectiveSourceId) s.live.selectedCategoryId else "",
+                    categoryName = if (s.live.sourceId == effectiveSourceId) s.live.selectedCategoryName else "热度",
+                    query = if (s.live.sourceId == effectiveSourceId) s.live.searchQuery else "",
+                )
+            }
+            return
+        }
         if (s.selectedCatalogSourceId != null && effectiveSourceId == null) {
             preferences.dualTrackSelectedSourceId = null
         }
@@ -594,6 +685,11 @@ class DualTrackViewModel internal constructor(
                         catalogLoadingMore = false,
                         catalogError = null,
                     )
+                }
+                if (res.items.isNotEmpty() || res.hero.isNotEmpty()) {
+                    scheduleRandomPreload(excludeId = lastRandomPickedId)
+                } else {
+                    cancelRandomPreload()
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -866,6 +962,74 @@ class DualTrackViewModel internal constructor(
         }
     }
 
+    private fun currentCatalogContextKey(stateNow: DualTrackUiState = mutableState.value): String =
+        "${stateNow.selectedCatalogSourceId ?: "__all__"}|${stateNow.selectedCategoryId}|${stateNow.selectedCategory}|${stateNow.catalogFolderPath.orEmpty()}"
+
+    private fun cancelRandomPreload() {
+        randomPreloadJob?.cancel()
+        randomPreloadJob = null
+        randomPreloadDeferred?.cancel()
+        randomPreloadDeferred = null
+        randomPreloadContextKey = null
+    }
+
+    private fun scheduleRandomPreload(excludeId: String?) {
+        val stateNow = mutableState.value
+        val activeSource = stateNow.selectedCatalogSourceId?.let { id ->
+            stateNow.sources.firstOrNull { it.id == id }
+        }
+        if (activeSource?.layout == "feed" || activeSource?.layout == "live") return
+        val pool = (stateNow.catalogItems + stateNow.heroItems)
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+        if (pool.isEmpty()) return
+
+        val ctxKey = currentCatalogContextKey(stateNow)
+        val candidates = if (pool.size > 1 && !excludeId.isNullOrBlank()) {
+            pool.filter { it.id != excludeId }.ifEmpty { pool }
+        } else {
+            pool
+        }
+        val picked = candidates.random()
+        val historyRec = stateNow.history.firstOrNull { it.itemId == picked.id }
+        val savedRoute = historyRec?.routeId ?: preferences.dualTrackSelectedRoute(picked.id)
+        val targetEpisode = historyRec?.episode ?: 1
+        val resumeMs = ((historyRec?.positionSec ?: 0.0) * 1000.0).toLong()
+
+        cancelRandomPreload()
+        randomPreloadContextKey = ctxKey
+        randomPreloadDeferred = viewModelScope.async(Dispatchers.IO) {
+            runCatching {
+                val detail = engine.detail(picked.id, fallbackItem = picked)
+                val routeId = resolvePreferredRouteId(detail.routes, savedRoute) ?: return@runCatching null
+                val info = engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = targetEpisode)
+                val route = detail.routes.firstOrNull { it.routeId == routeId }
+                val isCloudTrack = route?.let { it.isEmbyTrack || it.isAlistTrack }
+                    ?: (routeId.startsWith("emby:") || routeId.startsWith("alist:"))
+                if (isCloudTrack && !info.isHls) {
+                    runCatching {
+                        playback.prewarmStreamUrl(
+                            url = info.mediaUrl,
+                            headers = info.playbackHeaders,
+                            isHls = false,
+                            prewarmHotHead = false,
+                        )
+                    }
+                }
+                PreloadedRandomPick(
+                    contextKey = ctxKey,
+                    item = picked,
+                    detail = detail,
+                    routeId = routeId,
+                    episode = targetEpisode,
+                    startPositionMs = resumeMs,
+                    playInfo = info,
+                )
+            }.getOrNull()
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun playRandomFromCurrentCatalog() {
         val stateNow = mutableState.value
         if (stateNow.randomPlayLoading) return
@@ -876,19 +1040,41 @@ class DualTrackViewModel internal constructor(
             showToast(if (stateNow.catalogLoading) "当前栏目正在加载，请稍候" else "当前栏目暂无可播影片")
             return
         }
-        val candidates = if (pool.size > 1 && lastRandomPickedId != null) {
-            pool.filter { it.id != lastRandomPickedId }.ifEmpty { pool }
-        } else {
-            pool
-        }
-        val picked = candidates.random()
-        lastRandomPickedId = picked.id
+
+        val ctxKey = currentCatalogContextKey(stateNow)
+        val pendingPreload = if (randomPreloadContextKey == ctxKey) randomPreloadDeferred else null
+        randomPreloadDeferred = null
+        randomPreloadContextKey = null
 
         randomPlayJob?.cancel()
         detailJob?.cancel()
+
+        // Fast-path: if preload is already completed and non-null, launch playback immediately without spinner
+        if (pendingPreload != null && pendingPreload.isCompleted && !pendingPreload.isCancelled) {
+            val ready = runCatching { pendingPreload.getCompleted() }.getOrNull()
+            if (ready != null) {
+                launchPreloadedRandom(ready)
+                return
+            }
+        }
+
         mutableState.update { it.copy(randomPlayLoading = true) }
         randomPlayJob = viewModelScope.launch {
             try {
+                val preloaded = pendingPreload?.let { runCatching { it.await() }.getOrNull() }
+                if (preloaded != null) {
+                    mutableState.update { it.copy(randomPlayLoading = false) }
+                    launchPreloadedRandom(preloaded)
+                    return@launch
+                }
+
+                val candidates = if (pool.size > 1 && lastRandomPickedId != null) {
+                    pool.filter { it.id != lastRandomPickedId }.ifEmpty { pool }
+                } else {
+                    pool
+                }
+                val picked = candidates.random()
+                lastRandomPickedId = picked.id
                 val detail = withContext(Dispatchers.IO) {
                     engine.detail(picked.id, fallbackItem = picked)
                 }
@@ -900,6 +1086,7 @@ class DualTrackViewModel internal constructor(
                 if (routeId == null) {
                     mutableState.update { it.copy(randomPlayLoading = false) }
                     showToast("随机影片暂无可用播放线路")
+                    scheduleRandomPreload(excludeId = picked.id)
                     return@launch
                 }
                 mutableState.update {
@@ -917,6 +1104,7 @@ class DualTrackViewModel internal constructor(
                     startPositionMs = ((historyRec?.positionSec ?: 0.0) * 1000.0).toLong(),
                     routeId = routeId,
                 )
+                scheduleRandomPreload(excludeId = picked.id)
             } catch (error: CancellationException) {
                 mutableState.update { it.copy(randomPlayLoading = false) }
                 throw error
@@ -925,6 +1113,63 @@ class DualTrackViewModel internal constructor(
                 showToast(error.message?.takeIf { it.isNotBlank() } ?: "随机开播失败，请重试")
             }
         }
+    }
+
+    private fun launchPreloadedRandom(pick: PreloadedRandomPick) {
+        lastRandomPickedId = pick.item.id
+        preferences.saveDualTrackSelectedRoute(pick.detail.item.id, pick.routeId)
+        activeAttemptedRoutes.clear()
+        activeAttemptedRoutes.add(pick.routeId)
+        lastHandledPlaybackError = null
+        pendingResumePositionMs = pick.startPositionMs.coerceAtLeast(0L)
+
+        val resolvedRouteId = pick.playInfo.routeId.ifBlank { pick.routeId }
+        val selectedRoute = pick.detail.routes.firstOrNull { it.routeId == resolvedRouteId }
+        val isCloudTrack = selectedRoute?.let { it.isEmbyTrack || it.isAlistTrack }
+            ?: (resolvedRouteId.startsWith("emby:") || resolvedRouteId.startsWith("alist:"))
+        val useRedirectCache = isCloudTrack && !pick.playInfo.isHls
+        val useCloudAcceleration = useRedirectCache && preferences.dualTrackCloudMultiRange
+        val mediaKey = "${pick.detail.item.id}:${pick.routeId}:${pick.episode}".hashCode().toLong()
+            .let { if (it == 0L) 1L else kotlin.math.abs(it) }
+        val epLabel = if (pick.detail.item.episodesCount > 1) " 第${pick.episode}集" else ""
+
+        mutableState.update {
+            it.copy(
+                detail = pick.detail,
+                detailOpen = false,
+                detailLoading = false,
+                detailError = null,
+                selectedRouteId = resolvedRouteId,
+                playerOpen = true,
+                playerEpisode = pick.episode,
+                playerState = V1PlayerMachineState.PREPARING,
+                playerStatusText = "随机直达播放中...",
+                playInfo = pick.playInfo,
+                fatalErrorCode = "",
+                drawerMode = null,
+                randomPlayLoading = false,
+            )
+        }
+        val started = playback.playStream(
+            mediaKey = mediaKey,
+            title = "${pick.detail.item.title}$epLabel",
+            url = pick.playInfo.mediaUrl,
+            isHls = pick.playInfo.isHls,
+            resumePositionMs = pendingResumePositionMs,
+            headers = pick.playInfo.playbackHeaders,
+            autoPlay = true,
+            format = pick.playInfo.format,
+            bypassDiskCache = true,
+            enableCloudAcceleration = useCloudAcceleration,
+            useRedirectCache = useRedirectCache,
+            externalSubtitles = pick.playInfo.externalSubtitles,
+            normalizeLoudness = !isCloudTrack,
+        )
+        if (!started) {
+            triggerAutomaticFallback(errorReason = "RANDOM_PLAY_INIT_FAILED", failedRouteId = resolvedRouteId)
+        }
+        // Immediately preload the next random pick for zero-latency follow-up taps
+        scheduleRandomPreload(excludeId = pick.item.id)
     }
 
     fun openDetail(item: V1MediaItem, autoPlayRecord: V1WatchHistoryRecord? = null) {
@@ -1288,6 +1533,7 @@ class DualTrackViewModel internal constructor(
                     enableCloudAcceleration = useCloudAcceleration,
                     useRedirectCache = useRedirectCache,
                     externalSubtitles = info.externalSubtitles,
+                    normalizeLoudness = !isCloudTrack,
                 )
                 if (!started) {
                     throw IllegalStateException("Media3 初始化播放失败")
@@ -1492,6 +1738,9 @@ class DualTrackViewModel internal constructor(
         syncCurrentPlaybackHistory(force = true)
         if (mutableState.value.playerOpen) {
             playback.pause()
+        }
+        if (feedPoolInitialized && mutableState.value.feed.playerOpen) {
+            feedPool.pause()
         }
     }
 
@@ -1737,6 +1986,7 @@ class DualTrackViewModel internal constructor(
         scheme: String = "http",
         host: String = "",
         portText: String = "",
+        layout: String? = null,
     ) {
         viewModelScope.launch {
             mutableState.update { it.copy(savingSource = true) }
@@ -1758,6 +2008,7 @@ class DualTrackViewModel internal constructor(
                         scheme = scheme,
                         host = host,
                         port = parsedPort,
+                        layout = layout,
                     )
                     engine.sources()
                 }
@@ -2175,9 +2426,10 @@ class DualTrackViewModel internal constructor(
         if (sourceId.isBlank()) return
         feedJob?.cancel()
         feedLoadMoreJob?.cancel()
-        playback.pause()
+        if (feedPoolInitialized) feedPool.stopAndClear()
         val prevFeed = mutableState.value.feed
         val preservedCategories = if (prevFeed.sourceId == sourceId) prevFeed.categories else emptyList()
+        preselectedRandomFeedIndex = -1
         mutableState.update {
             it.copy(
                 feed = TvBoxFeedUiState(
@@ -2195,6 +2447,9 @@ class DualTrackViewModel internal constructor(
                     error = null,
                     activeItemId = null,
                     activeMediaKey = null,
+                    playerOpen = false,
+                    activeIndex = 0,
+                    speed = prevFeed.speed,
                 ),
             )
         }
@@ -2225,6 +2480,7 @@ class DualTrackViewModel internal constructor(
                         ),
                     )
                 }
+                preselectAndPrewarmRandomFeedItem(uniqueItems)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -2241,6 +2497,123 @@ class DualTrackViewModel internal constructor(
                 }
             }
         }
+    }
+
+    private fun preselectAndPrewarmRandomFeedItem(items: List<TvBoxFeedItem>) {
+        val playableIndices = items.indices.filter { items[it].playUrl.isNotBlank() }
+        if (playableIndices.isEmpty()) {
+            preselectedRandomFeedIndex = -1
+            return
+        }
+        val filtered = if (playableIndices.size > 1 && lastRandomFeedItemId != null) {
+            playableIndices.filter { items[it].id != lastRandomFeedItemId }.ifEmpty { playableIndices }
+        } else {
+            playableIndices
+        }
+        val chosenIndex = filtered.random()
+        preselectedRandomFeedIndex = chosenIndex
+        ensureFeedPool().prewarmSingleForBrowser(items[chosenIndex])
+    }
+
+    fun playRandomFromCurrentFeed() {
+        val f = mutableState.value.feed
+        if (f.items.isEmpty()) {
+            showToast(if (f.loading) "短视频正在加载，请稍候" else "当前分类暂无可播短视频")
+            return
+        }
+        val targetIndex = if (preselectedRandomFeedIndex in f.items.indices &&
+            f.items[preselectedRandomFeedIndex].playUrl.isNotBlank()
+        ) {
+            preselectedRandomFeedIndex
+        } else {
+            val playable = f.items.indices.filter { f.items[it].playUrl.isNotBlank() }
+            if (playable.isEmpty()) {
+                showToast("当前列表暂无可播直链")
+                return
+            }
+            playable.random()
+        }
+        lastRandomFeedItemId = f.items[targetIndex].id
+        openFeedPlayerAt(targetIndex)
+    }
+
+    fun openFeedPlayerAt(index: Int) {
+        val f = mutableState.value.feed
+        if (index !in f.items.indices) return
+        val item = f.items[index]
+        // Stop long-form player if active so audio tracks never collide
+        playback.stop()
+        val mediaKey = feedMediaKey(f.sourceId, item.id)
+        mutableState.update {
+            it.copy(
+                playerOpen = false,
+                feed = it.feed.copy(
+                    playerOpen = true,
+                    activeIndex = index,
+                    activeItemId = item.id,
+                    activeMediaKey = mediaKey,
+                ),
+            )
+        }
+        ensureFeedPool().setSpeed(f.speed)
+        ensureFeedPool().playAt(f.items, index)
+        if (index >= f.items.size - 5 && f.hasMore && !f.loadingMore) {
+            loadMoreFeed()
+        }
+    }
+
+    fun onFeedPageChanged(index: Int) {
+        val f = mutableState.value.feed
+        if (!f.playerOpen || index !in f.items.indices) return
+        val item = f.items[index]
+        val mediaKey = feedMediaKey(f.sourceId, item.id)
+        if (f.activeIndex != index || f.activeItemId != item.id) {
+            mutableState.update {
+                it.copy(
+                    feed = it.feed.copy(
+                        activeIndex = index,
+                        activeItemId = item.id,
+                        activeMediaKey = mediaKey,
+                    ),
+                )
+            }
+        }
+        ensureFeedPool().playAt(f.items, index)
+        if (index >= f.items.size - 5 && f.hasMore && !f.loadingMore) {
+            loadMoreFeed()
+        }
+    }
+
+    fun retryFeedItem(index: Int) {
+        val f = mutableState.value.feed
+        if (index !in f.items.indices) return
+        ensureFeedPool().playAt(f.items, index, forceReload = true)
+    }
+
+    fun closeFeedPlayer() {
+        val items = mutableState.value.feed.items
+        if (feedPoolInitialized) {
+            feedPool.stopAndClear()
+        }
+        mutableState.update {
+            it.copy(
+                feed = it.feed.copy(
+                    playerOpen = false,
+                ),
+            )
+        }
+        if (items.isNotEmpty()) {
+            preselectAndPrewarmRandomFeedItem(items)
+        }
+    }
+
+    fun cycleFeedSpeed() {
+        val next = ensureFeedPool().cycleSpeed()
+        mutableState.update { it.copy(feed = it.feed.copy(speed = next)) }
+    }
+
+    fun seekFeedBy(deltaMs: Long) {
+        if (feedPoolInitialized) feedPool.seekBy(deltaMs)
     }
 
     fun loadMoreFeed() {
@@ -2320,56 +2693,241 @@ class DualTrackViewModel internal constructor(
 
     fun playFeedItem(item: TvBoxFeedItem, forceReload: Boolean = false) {
         val f = mutableState.value.feed
-        val sourceId = f.sourceId.ifBlank { mutableState.value.selectedCatalogSourceId.orEmpty() }
-        val mediaKey = feedMediaKey(sourceId, item.id)
-        val snap = playback.snapshot.value
-        if (!forceReload && f.activeItemId == item.id && snap.mediaId == mediaKey && snap.error == null) {
-            if (!snap.isPlaying && !snap.isBuffering) {
-                playback.player.play()
-            }
-            return
+        val idx = f.items.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+        if (forceReload) {
+            retryFeedItem(idx)
+        } else {
+            openFeedPlayerAt(idx)
         }
-        mutableState.update {
-            it.copy(feed = it.feed.copy(activeItemId = item.id, activeMediaKey = mediaKey))
-        }
-        if (item.playUrl.isBlank()) {
-            playback.stop()
-            return
-        }
-        playback.setRepeatOne(true)
-        val isHls = item.playUrl.contains(".m3u8", ignoreCase = true)
-        playback.playStream(
-            mediaKey = mediaKey,
-            title = item.title,
-            url = item.playUrl,
-            isHls = isHls,
-            resumePositionMs = 0L,
-            autoPlay = true,
-            bypassDiskCache = true,
-            enableCloudAcceleration = false,
-            useRedirectCache = false,
-        )
     }
 
     fun toggleFeedPlayback() {
-        playback.togglePlayback()
+        if (feedPoolInitialized) feedPool.togglePlayback()
     }
 
     fun pauseFeedPlayback() {
-        playback.setRepeatOne(false)
-        playback.pause()
+        if (feedPoolInitialized) feedPool.pause()
     }
 
     fun seekFeedTo(positionMs: Long) {
-        playback.seekTo(positionMs)
+        if (feedPoolInitialized) feedPool.seekTo(positionMs)
     }
 
     fun exitFeedPlayback() {
         feedJob?.cancel()
         feedLoadMoreJob?.cancel()
-        playback.setRepeatOne(false)
-        playback.stop()
+        preselectedRandomFeedIndex = -1
+        if (feedPoolInitialized) {
+            feedPool.stopAndClear()
+        }
         mutableState.update { it.copy(feed = TvBoxFeedUiState()) }
+    }
+
+    // ===== Pure Live Mode (layout == "live") =====
+
+    fun loadLiveRooms(
+        sourceId: String = mutableState.value.live.sourceId.ifBlank { mutableState.value.selectedCatalogSourceId.orEmpty() },
+        categoryId: String = "",
+        categoryName: String = "热度",
+        query: String = "",
+    ) {
+        if (sourceId.isBlank()) return
+        liveJob?.cancel()
+        liveLoadMoreJob?.cancel()
+        val prev = mutableState.value.live
+        val preservedCategories = if (prev.sourceId == sourceId) prev.categories else emptyList()
+        mutableState.update {
+            it.copy(
+                live = TvBoxLiveUiState(
+                    sourceId = sourceId,
+                    rooms = emptyList(),
+                    categories = preservedCategories,
+                    selectedCategoryId = categoryId,
+                    selectedCategoryName = categoryName.ifBlank { "热度" },
+                    searchQuery = query.trim(),
+                    page = 1,
+                    pageCount = 1,
+                    loading = true,
+                    loadingMore = false,
+                    error = null,
+                    playerOpen = false,
+                    activeIndex = 0,
+                ),
+            )
+        }
+        liveJob = viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    engine.loadTvBoxLivePage(
+                        sourceId = sourceId,
+                        page = 1,
+                        categoryId = categoryId,
+                        query = query.trim(),
+                    )
+                }
+                val uniqueRooms = res.rooms.distinctBy { it.id }
+                mutableState.update { state ->
+                    if (state.live.sourceId != sourceId) return@update state
+                    state.copy(
+                        live = state.live.copy(
+                            rooms = uniqueRooms,
+                            categories = if (res.categories.isNotEmpty()) res.categories else state.live.categories,
+                            page = res.page,
+                            pageCount = res.pageCount,
+                            loading = false,
+                            loadingMore = false,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                logs.error("live_load_failed", "source=$sourceId cat=$categoryId q=$query", error)
+                mutableState.update { state ->
+                    if (state.live.sourceId != sourceId) return@update state
+                    state.copy(
+                        live = state.live.copy(
+                            loading = false,
+                            loadingMore = false,
+                            error = error.message ?: "直播间列表加载失败",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMoreLiveRooms() {
+        val current = mutableState.value.live
+        if (current.sourceId.isBlank() || current.loading || current.loadingMore || !current.hasMore) return
+        val targetSourceId = current.sourceId
+        val nextPage = current.page + 1
+        mutableState.update { it.copy(live = it.live.copy(loadingMore = true)) }
+        liveLoadMoreJob?.cancel()
+        liveLoadMoreJob = viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    engine.loadTvBoxLivePage(
+                        sourceId = targetSourceId,
+                        page = nextPage,
+                        categoryId = current.selectedCategoryId,
+                        query = current.searchQuery,
+                    )
+                }
+                mutableState.update { state ->
+                    val lv = state.live
+                    if (lv.sourceId != targetSourceId || lv.selectedCategoryId != current.selectedCategoryId || lv.searchQuery != current.searchQuery) {
+                        return@update state
+                    }
+                    val seen = lv.rooms.mapTo(HashSet()) { it.id }
+                    val appended = res.rooms.filter { seen.add(it.id) }
+                    state.copy(
+                        live = lv.copy(
+                            rooms = lv.rooms + appended,
+                            page = res.page,
+                            pageCount = res.pageCount,
+                            loadingMore = false,
+                        ),
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                logs.error("live_load_more_failed", "source=$targetSourceId page=$nextPage", error)
+                mutableState.update { it.copy(live = it.live.copy(loadingMore = false)) }
+            }
+        }
+    }
+
+    fun selectLiveCategory(category: TvBoxCategory?) {
+        val sourceId = mutableState.value.live.sourceId.ifBlank { mutableState.value.selectedCatalogSourceId.orEmpty() }
+        if (sourceId.isBlank()) return
+        val targetId = category?.id.orEmpty()
+        val targetName = category?.name?.takeIf { it.isNotBlank() } ?: "热度"
+        loadLiveRooms(
+            sourceId = sourceId,
+            categoryId = targetId,
+            categoryName = targetName,
+            query = "",
+        )
+    }
+
+    fun searchLiveRooms(query: String) {
+        val sourceId = mutableState.value.live.sourceId.ifBlank { mutableState.value.selectedCatalogSourceId.orEmpty() }
+        if (sourceId.isBlank()) return
+        val clean = query.trim()
+        loadLiveRooms(
+            sourceId = sourceId,
+            categoryId = mutableState.value.live.selectedCategoryId,
+            categoryName = if (clean.isNotEmpty()) "搜索: $clean" else mutableState.value.live.selectedCategoryName,
+            query = clean,
+        )
+    }
+
+    fun openLivePlayerAt(index: Int) {
+        val rooms = mutableState.value.live.rooms
+        if (rooms.isEmpty()) return
+        val safeIdx = index.coerceIn(0, rooms.lastIndex)
+        mutableState.update {
+            it.copy(
+                live = it.live.copy(
+                    playerOpen = true,
+                    activeIndex = safeIdx,
+                ),
+            )
+        }
+        if (safeIdx >= rooms.size - 3) {
+            loadMoreLiveRooms()
+        }
+    }
+
+    fun onLivePageChanged(index: Int) {
+        val rooms = mutableState.value.live.rooms
+        if (rooms.isEmpty()) return
+        val safeIdx = index.coerceIn(0, rooms.lastIndex)
+        mutableState.update { it.copy(live = it.live.copy(activeIndex = safeIdx)) }
+        if (safeIdx >= rooms.size - 3) {
+            loadMoreLiveRooms()
+        }
+    }
+
+    fun playRandomFromCurrentLive() {
+        val rooms = mutableState.value.live.rooms
+        if (rooms.isEmpty()) {
+            showToast(if (mutableState.value.live.loading) "直播间正在加载，请稍候" else "当前暂无免费直播间")
+            return
+        }
+        openLivePlayerAt(rooms.indices.random())
+    }
+
+    fun closeLivePlayer() {
+        mutableState.update { it.copy(live = it.live.copy(playerOpen = false)) }
+    }
+
+    fun removeUnavailableLiveRoom(roomId: String, reason: String = "") {
+        var shouldClose = false
+        mutableState.update { state ->
+            val lv = state.live
+            val idx = lv.rooms.indexOfFirst { it.id == roomId }
+            if (idx < 0) return@update state
+            val updated = lv.rooms.filterNot { it.id == roomId }
+            if (updated.isEmpty()) {
+                shouldClose = true
+                state.copy(live = lv.copy(rooms = emptyList(), playerOpen = false, activeIndex = 0))
+            } else {
+                val nextIdx = lv.activeIndex.coerceIn(0, updated.lastIndex)
+                state.copy(live = lv.copy(rooms = updated, activeIndex = nextIdx))
+            }
+        }
+        val msg = reason.ifBlank { "该房间已下播或转为私密" }
+        showToast(if (shouldClose) "$msg，已返回列表" else "$msg，已自动切换下一间")
+    }
+
+    fun exitLiveSource() {
+        liveJob?.cancel()
+        liveLoadMoreJob?.cancel()
+        mutableState.update { it.copy(live = TvBoxLiveUiState()) }
     }
 
     fun showToast(message: String) {

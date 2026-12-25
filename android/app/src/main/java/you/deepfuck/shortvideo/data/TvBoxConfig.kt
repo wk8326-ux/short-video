@@ -308,8 +308,11 @@ object TvBoxConfigCodec {
         }
     }
 
-    internal fun normalizeLayout(raw: String?): String =
-        if (raw?.trim().equals("feed", ignoreCase = true)) "feed" else "grid"
+    internal fun normalizeLayout(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "feed" -> "feed"
+        "live" -> "live"
+        else -> "grid"
+    }
 
     internal fun encode(config: TvBoxConfig): JSONObject = JSONObject()
         .put("origin", config.origin ?: JSONObject.NULL)

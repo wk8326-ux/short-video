@@ -467,6 +467,7 @@ private fun SourceListRow(
 ) {
     val colors = LocalDualTrackColors.current
     val isAlist = source.provider == "alist" || source.provider == "openlist"
+    val isFeed = source.provider == "tvbox" && source.layout == "feed"
     val circuitNote = when {
         source.circuitState == "OPEN" -> "已熔断"
         source.circuitState == "HALF-OPEN" -> "半开探测"
@@ -508,7 +509,7 @@ private fun SourceListRow(
                         .clip(RoundedCornerShape(4.dp))
                         .background(
                             when {
-                                isAlist -> colors.accentSoft
+                                isAlist || isFeed -> colors.accentSoft
                                 source.provider == "emby" -> colors.warnSoft
                                 else -> colors.okSoft
                             },
@@ -519,10 +520,11 @@ private fun SourceListRow(
                         text = when {
                             isAlist -> "AList"
                             source.provider == "emby" -> "Emby"
+                            isFeed -> "短视频"
                             else -> "TVBox"
                         },
                         color = when {
-                            isAlist -> colors.accent
+                            isAlist || isFeed -> colors.accent
                             source.provider == "emby" -> colors.warn
                             else -> colors.ok
                         },
@@ -545,7 +547,7 @@ private fun SourceListRow(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${source.protocol} · $circuitNote · ${source.quality}",
+                    text = "${if (isFeed) "TVBox · 短视频流" else source.protocol} · $circuitNote · ${source.quality}",
                     color = colors.textSecondary,
                     fontSize = 11.sp,
                 )
@@ -760,6 +762,7 @@ internal fun SourceEditorDialog(
         scheme: String,
         host: String,
         portText: String,
+        layout: String?,
     ) -> Unit,
     onImportJson: (String) -> Unit,
     onExportSource: (V1MediaSource) -> String,
@@ -796,6 +799,15 @@ internal fun SourceEditorDialog(
     var passwordVisible by remember(editingSource) { mutableStateOf(false) }
     var anonymous by remember(editingSource) { mutableStateOf(editingSource?.anonymous ?: true) }
     var enabled by remember(editingSource) { mutableStateOf(editingSource?.enabled ?: true) }
+    var layout by remember(editingSource) {
+        mutableStateOf(
+            when (editingSource?.layout) {
+                "feed" -> "feed"
+                "live" -> "live"
+                else -> "grid"
+            },
+        )
+    }
 
     val canSubmitCurrentForm = if (provider == "emby") {
         host.isNotBlank() && username.isNotBlank()
@@ -1047,6 +1059,42 @@ internal fun SourceEditorDialog(
                         } else {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "展示形态",
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(end = 4.dp),
+                                )
+                                listOf("grid" to "电影墙", "feed" to "短视频流", "live" to "直播流").forEach { (lKey, lLabel) ->
+                                    val active = layout == lKey
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (active) colors.accentSoft else colors.bgPanel)
+                                            .border(
+                                                1.dp,
+                                                if (active) colors.accentBorder else colors.borderSubtle,
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .clickable { layout = lKey }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = lLabel,
+                                            color = if (active) colors.accent else colors.textSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -1160,6 +1208,7 @@ internal fun SourceEditorDialog(
                             scheme,
                             host,
                             portText,
+                            if (provider == "tvbox") layout else null,
                         )
                     }
                 },

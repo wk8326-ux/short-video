@@ -34,9 +34,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 
 internal object DualTrackMotion {
-    /** Emphatic slow -> fast -> slow power curve (Quintic/Expo In-Out) for Logo 120deg turn */
-    val LogoPowerEasing = CubicBezierEasing(0.76f, 0f, 0.24f, 1f)
-    const val LOGO_TURN_DURATION_MS = 480
+    /** Deliberate, graceful turn curve so the user catches the motion when focus returns to top-left */
+    val LogoPowerEasing = CubicBezierEasing(0.22f, 0.92f, 0.28f, 1f)
+    const val LOGO_TURN_DURATION_MS = 1400
+    const val LOGO_TURN_DELAY_MS = 140L
 
     val MicroBounceSpring = spring<Float>(
         dampingRatio = 0.64f,

@@ -107,4 +107,20 @@ class DualTrackModelsTest {
         assertFalse(json.has("password"))
         assertEquals("主力 CMS", json.getString("name"))
     }
+
+    @Test
+    fun mediaSourceFromJsonPreservesLiveAndFeedLayouts() {
+        val liveSrc = V1MediaSource.fromJson(
+            JSONObject("""{"id":"tv-live","name":"SWAG 纯净直播","provider":"tvbox","layout":"live"}"""),
+        )
+        val feedSrc = V1MediaSource.fromJson(
+            JSONObject("""{"id":"tv-feed","name":"短视频","provider":"tvbox","layout":"feed"}"""),
+        )
+        val defaultSrc = V1MediaSource.fromJson(
+            JSONObject("""{"id":"tv-grid","name":"电影墙","provider":"tvbox","layout":"other"}"""),
+        )
+        assertEquals("live", liveSrc.layout)
+        assertEquals("feed", feedSrc.layout)
+        assertEquals("grid", defaultSrc.layout)
+    }
 }

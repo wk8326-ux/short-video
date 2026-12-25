@@ -5,24 +5,45 @@ import android.text.Html
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import okhttp3.CacheControl
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import you.deepfuck.shortvideo.media.Ipv4PreferredDns
+
+internal fun defaultTvBoxHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    .dns(Ipv4PreferredDns())
+    .connectionPool(ConnectionPool(16, 3, TimeUnit.MINUTES))
+    .dispatcher(
+        Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 8
+        },
+    )
+    .connectTimeout(8, TimeUnit.SECONDS)
+    .readTimeout(14, TimeUnit.SECONDS)
+    .callTimeout(20, TimeUnit.SECONDS)
+    .build()
 
 /** Blocking, standalone CMS client. Call network methods from an IO dispatcher. */
 class TvBoxRepository(
     context: Context,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS).build(),
+    private val client: OkHttpClient = defaultTvBoxHttpClient(),
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val spiders: TvBoxSpiderTransport = TvBoxSpiderRuntime(context),
 ) {
@@ -31,6 +52,18 @@ class TvBoxRepository(
     private val movieSources = ConcurrentHashMap<Long, String>()
     private val pendingCalls = ConcurrentHashMap.newKeySet<Call>()
     private val requestGeneration = AtomicLong(0L)
+    private val inFlightRequests = ConcurrentHashMap<String, CompletableFuture<Payload>>()
+    private val revalidatingKeys = ConcurrentHashMap.newKeySet<String>()
+    private val revalidateThreadId = AtomicInteger(1)
+    private val revalidateExecutor: ExecutorService = Executors.newFixedThreadPool(
+        3,
+        ThreadFactory { runnable ->
+            Thread(runnable, "tvbox-swr-${revalidateThreadId.getAndIncrement()}").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        },
+    )
 
     init {
         if (store.config() == null) {
@@ -247,6 +280,7 @@ class TvBoxRepository(
         name: String,
         api: String,
         enabled: Boolean = true,
+        layout: String? = null,
     ): TvBoxSite {
         val cleanName = name.trim().ifBlank { "未命名源" }
         val cleanApi = api.trim()
@@ -256,6 +290,7 @@ class TvBoxRepository(
             throw TvBoxConfigException("TVBox 地址不能包含账号密码")
         }
         val canonicalApi = parsedUrl.newBuilder().fragment(null).build().toString()
+        val normalizedLayout = layout?.let(TvBoxConfigCodec::normalizeLayout)
         var savedSite: TvBoxSite? = null
         store.updateConfig { config ->
             val existing = existingId?.let { id -> config.sites.firstOrNull { it.id == id } }
@@ -264,6 +299,7 @@ class TvBoxRepository(
                     name = cleanName,
                     api = if (existing.type == 3 && existing.api.startsWith("csp_")) existing.api else canonicalApi,
                     enabled = enabled,
+                    layout = normalizedLayout ?: existing.layout,
                 )
                 savedSite = updated
                 config.copy(
@@ -283,7 +319,8 @@ class TvBoxRepository(
                                 .put("type", 1)
                                 .put("api", canonicalApi)
                                 .put("searchable", 1)
-                                .put("enabled", enabled),
+                                .put("enabled", enabled)
+                                .put("layout", normalizedLayout ?: "grid"),
                         ),
                     ).toString(),
                     origin = "local:manual",
@@ -294,7 +331,12 @@ class TvBoxRepository(
                     merged.copy(
                         sites = merged.sites.map { site ->
                             if (site.id == nextSite.id || TvBoxConfigCodec.fingerprint(site) == TvBoxConfigCodec.fingerprint(nextSite)) {
-                                savedSite = site.copy(name = cleanName, api = canonicalApi, enabled = enabled)
+                                savedSite = site.copy(
+                                    name = cleanName,
+                                    api = canonicalApi,
+                                    enabled = enabled,
+                                    layout = normalizedLayout ?: site.layout,
+                                )
                                 savedSite!!
                             } else {
                                 site
@@ -326,6 +368,7 @@ class TvBoxRepository(
                                 .apply {
                                     if (!site.spider.isNullOrBlank()) put("spider", site.spider)
                                     if (site.ext.isNotBlank()) put("ext", site.ext)
+                                    if (site.layout == "feed" || site.layout == "live") put("layout", site.layout)
                                 },
                         )
                     }
@@ -350,6 +393,7 @@ class TvBoxRepository(
 
     /** In-flight requests cannot repopulate caches belonging to an earlier generation. */
     fun clearCache() {
+        revalidatingKeys.clear()
         spiders.clearCache()
         store.clearCache()
         movieSources.clear()
@@ -358,11 +402,16 @@ class TvBoxRepository(
     /** Cancels this repository's active requests while preserving cached pages and local state. */
     fun cancelPendingRequests() {
         requestGeneration.incrementAndGet()
+        revalidatingKeys.clear()
         pendingCalls.toList().forEach(Call::cancel)
         spiders.cancel()
     }
 
-    fun close() { cancelPendingRequests(); spiders.close() }
+    fun close() {
+        cancelPendingRequests()
+        runCatching { revalidateExecutor.shutdownNow() }
+        spiders.close()
+    }
 
     /** No requests: counts are -1 until an unfiltered CMS catalog response supplies a total. */
     fun sourceSummaries(): List<MovieSource> = sites().filter { it.enabled }.map { summary(it, store.state(it.id)) }
@@ -436,7 +485,7 @@ class TvBoxRepository(
         val raw = download(url, MAX_RESPONSE_CHARS, requestEpoch)
         ensureRequestCurrent(requestEpoch)
         val root = try {
-            JSONObject(raw.trim().removePrefix("﻿"))
+            JSONObject(raw.trim().removePrefix("\uFEFF"))
         } catch (error: Exception) {
             throw TvBoxProtocolException("短视频流响应不是有效 JSON", error)
         }
@@ -470,6 +519,87 @@ class TvBoxRepository(
         )
     }
 
+    /**
+     * Live-room loader for sites marked with `layout == "live"`.
+     * Sends `GET {api}?pg={page}&t={categoryId}&wd={query}` and parses room metadata plus
+     * `live_engine` ("web" | "media3") and `live_embed_url` / `play_url`.
+     */
+    fun livePage(
+        sourceId: String,
+        page: Int = 1,
+        categoryId: String = "",
+        query: String = "",
+    ): TvBoxLivePage {
+        val safePage = page.coerceAtLeast(1)
+        val site = site(sourceId)
+        val requestEpoch = requestGeneration.get()
+        val url = site.api.toHttpUrl().newBuilder().apply {
+            listOf("ac", "pg", "t", "wd", "ids", "shuffle").forEach(::removeAllQueryParameters)
+            addQueryParameter("pg", safePage.toString())
+            categoryId.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("t", it) }
+            query.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("wd", it) }
+        }.build().toString()
+
+        val raw = download(url, MAX_RESPONSE_CHARS, requestEpoch)
+        ensureRequestCurrent(requestEpoch)
+        val root = try {
+            JSONObject(raw.trim().removePrefix("\uFEFF"))
+        } catch (error: Exception) {
+            throw TvBoxProtocolException("直播源响应不是有效 JSON", error)
+        }
+        val categories = if (root.optJSONArray("class") != null) parseCategories(root) else emptyList()
+        val resolvedPage = count(root, "page").takeIf { it > 0 } ?: safePage
+        val resolvedPageCount = count(root, "pagecount").takeIf { it > 0 } ?: resolvedPage
+        val baseHttpUrl = site.api.toHttpUrlOrNull()
+        val defaultEmbedUrl = site.api.trimEnd('/') + "/embed"
+        val listArray = root.optJSONArray("list") ?: JSONArray()
+        val rooms = ArrayList<TvBoxLiveRoom>(listArray.length())
+        for (i in 0 until listArray.length()) {
+            val item = listArray.optJSONObject(i) ?: continue
+            val vodId = item.text("vod_id")
+            if (vodId.isEmpty()) continue
+            val rawPlayUrl = extractFirstFeedPlayUrl(item)
+            val playUrl = resolveRelativeUrl(baseHttpUrl, rawPlayUrl)
+            val rawEmbedUrl = item.text("live_embed_url").ifEmpty { defaultEmbedUrl }
+            val embedUrl = resolveRelativeUrl(baseHttpUrl, rawEmbedUrl)
+            val avatarUrl = resolveRelativeUrl(baseHttpUrl, item.text("vod_pic"))
+            val engineRaw = item.text("live_engine").lowercase()
+            val engine = when {
+                engineRaw == "media3" || (engineRaw.isEmpty() && playUrl.isNotEmpty()) -> "media3"
+                else -> "web"
+            }
+            rooms += TvBoxLiveRoom(
+                id = vodId,
+                name = item.text("vod_name").ifEmpty { "直播间 ${i + 1}" },
+                avatarUrl = avatarUrl,
+                title = item.text("vod_content"),
+                remarks = item.text("vod_remarks"),
+                engine = engine,
+                embedUrl = embedUrl,
+                playUrl = playUrl,
+                viewers = item.optInt("live_viewers", 0).coerceAtLeast(0),
+                username = item.text("live_username"),
+                provider = item.text("live_provider"),
+            )
+        }
+        return TvBoxLivePage(
+            sourceId = site.id,
+            page = resolvedPage,
+            pageCount = resolvedPageCount,
+            categories = categories,
+            rooms = rooms,
+        )
+    }
+
+    private fun resolveRelativeUrl(base: okhttp3.HttpUrl?, raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        return base?.resolve(trimmed)?.toString() ?: trimmed
+    }
+
     private fun extractFirstFeedPlayUrl(item: JSONObject): String {
         val direct = item.text("play_url")
         if (direct.isNotEmpty()) return direct
@@ -491,6 +621,7 @@ class TvBoxRepository(
         page: Int = 1,
         query: String = "",
         forceRefresh: Boolean = false,
+        allowStaleWhileRevalidate: Boolean = false,
     ): TvBoxPage {
         require(page >= 1) { "CMS pages start at 1" }
         val site = site(sourceId)
@@ -498,7 +629,12 @@ class TvBoxRepository(
         val params = linkedMapOf("ac" to "detail", "pg" to page.toString())
         categoryId?.takeIf { it.isNotBlank() }?.let { params["t"] = it }
         query.trim().takeIf { it.isNotEmpty() }?.let { params["wd"] = it }
-        val response = request(site, params, forceRefresh) { requireArray(it, "list") }
+        val response = request(
+            site = site,
+            params = params,
+            forceRefresh = forceRefresh,
+            allowStaleWhileRevalidate = allowStaleWhileRevalidate,
+        ) { requireArray(it, "list") }
         if (categoryId.isNullOrBlank() && query.isBlank()) {
             val total = count(response.value, "total")
             if (total >= 0) store.updateResponseState(sourceId, response.url, response.generation, response.ticket) {
@@ -506,6 +642,26 @@ class TvBoxRepository(
             }
         }
         return parsePage(site, categoryId, page, response)
+    }
+
+    fun prefetchNextCategoryPage(sourceId: String, categoryId: String?, nextPage: Int) {
+        if (!TvBoxCachePolicy.ENHANCED_CACHE_ENABLED || nextPage < 2) return
+        if (revalidateExecutor.isShutdown) return
+        val epoch = requestGeneration.get()
+        runCatching {
+            revalidateExecutor.execute {
+                if (epoch != requestGeneration.get()) return@execute
+                runCatching {
+                    categoryPage(
+                        sourceId = sourceId,
+                        categoryId = categoryId,
+                        page = nextPage,
+                        forceRefresh = false,
+                        allowStaleWhileRevalidate = false,
+                    )
+                }
+            }
+        }
     }
 
     fun page(
@@ -874,6 +1030,7 @@ class TvBoxRepository(
         site: TvBoxSite,
         params: Map<String, String>,
         forceRefresh: Boolean,
+        allowStaleWhileRevalidate: Boolean = false,
         validate: (JSONObject) -> Unit,
     ): Payload {
         val requestEpoch = requestGeneration.get()
@@ -893,6 +1050,62 @@ class TvBoxRepository(
             validate(cachedValue)
             return Payload(cachedValue, true, generation, url, cached?.optLong("ticket") ?: 0L)
         }
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED &&
+            allowStaleWhileRevalidate &&
+            !forceRefresh &&
+            !isDetailLookup &&
+            cachedValue != null &&
+            age in (CACHE_FRESH_MS + 1)..CACHE_STALE_MS
+        ) {
+            validate(cachedValue)
+            scheduleBackgroundRevalidate(
+                site = site,
+                params = params,
+                url = url,
+                requestEpoch = requestEpoch,
+                generation = generation,
+                cachedTicket = cached?.optLong("ticket") ?: 0L,
+                validate = validate,
+            )
+            return Payload(cachedValue, true, generation, url, cached?.optLong("ticket") ?: 0L)
+        }
+        if (!TvBoxCachePolicy.ENHANCED_CACHE_ENABLED || isDetailLookup) {
+            return executeNetworkRequest(site, params, url, requestEpoch, generation, cached, cachedValue, age, isDetailLookup, validate)
+        }
+        val flightKey = "${site.id}|$url|$forceRefresh"
+        val created = CompletableFuture<Payload>()
+        val existing = inFlightRequests.putIfAbsent(flightKey, created)
+        if (existing != null) {
+            return try {
+                existing.get()
+            } catch (error: ExecutionException) {
+                throw (error.cause ?: error)
+            }
+        }
+        return try {
+            val result = executeNetworkRequest(site, params, url, requestEpoch, generation, cached, cachedValue, age, isDetailLookup, validate)
+            created.complete(result)
+            result
+        } catch (error: Throwable) {
+            created.completeExceptionally(error)
+            throw error
+        } finally {
+            inFlightRequests.remove(flightKey, created)
+        }
+    }
+
+    private fun executeNetworkRequest(
+        site: TvBoxSite,
+        params: Map<String, String>,
+        url: String,
+        requestEpoch: Long,
+        generation: Long,
+        cached: JSONObject?,
+        cachedValue: JSONObject?,
+        age: Long,
+        isDetailLookup: Boolean,
+        validate: (JSONObject) -> Unit,
+    ): Payload {
         val ticket = store.beginResponse(site.id, url, generation, cached?.optLong("ticket") ?: 0L)
             ?: throw CancellationException("TVBox request invalidated before it started")
         val text = try {
@@ -922,6 +1135,53 @@ class TvBoxRepository(
         ensureRequestCurrent(requestEpoch)
         if (!isDetailLookup) store.cache(site.id, url, payload, nowMs(), generation, ticket)
         return Payload(payload, false, generation, url, ticket)
+    }
+
+    private fun scheduleBackgroundRevalidate(
+        site: TvBoxSite,
+        params: Map<String, String>,
+        url: String,
+        requestEpoch: Long,
+        generation: Long,
+        cachedTicket: Long,
+        validate: (JSONObject) -> Unit,
+    ) {
+        if (revalidateExecutor.isShutdown) return
+        val key = "${site.id}|$url"
+        if (!revalidatingKeys.add(key)) return
+        runCatching {
+            revalidateExecutor.execute {
+                try {
+                    if (requestEpoch != requestGeneration.get() || generation != store.generation()) return@execute
+                    val flightKey = "$key|false"
+                    val created = CompletableFuture<Payload>()
+                    if (inFlightRequests.putIfAbsent(flightKey, created) != null) return@execute
+                    try {
+                        val ticket = store.beginResponse(site.id, url, generation, cachedTicket) ?: return@execute
+                        val text = if (site.type == 3) spiders.request(site, params) else download(url, MAX_RESPONSE_CHARS, requestEpoch)
+                        val trimmedText = text.trim().removePrefix("\uFEFF").trim()
+                        val payload = if (site.type == 0 || trimmedText.startsWith("<?xml", ignoreCase = true) || trimmedText.startsWith("<rss", ignoreCase = true)) {
+                            parseXmlCmsToJson(trimmedText)
+                        } else {
+                            JSONObject(TvBoxConfigCodec.stripJsonCommentsAndTrailingCommas(trimmedText))
+                        }
+                        if (payload.has("code") && payload.text("code") !in setOf("1", "200")) return@execute
+                        validate(payload)
+                        if (requestEpoch != requestGeneration.get() || generation != store.generation()) return@execute
+                        store.cache(site.id, url, payload, nowMs(), generation, ticket)
+                        created.complete(Payload(payload, false, generation, url, ticket))
+                    } catch (err: Throwable) {
+                        created.completeExceptionally(err)
+                    } finally {
+                        inFlightRequests.remove(flightKey, created)
+                    }
+                } finally {
+                    revalidatingKeys.remove(key)
+                }
+            }
+        }.onFailure {
+            revalidatingKeys.remove(key)
+        }
     }
 
     private fun decodeWithMultiRepoFallback(

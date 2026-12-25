@@ -219,4 +219,116 @@ class TvBoxFeedAndCategoriesCacheTest {
         assertEquals(4, afterInvalidate.size)
         assertEquals(3, server.requestCount)
     }
+
+    @Test
+    fun swrReturnsStalePageImmediatelyAndRefreshesInBackground() {
+        val apiUrl = server.url("/swr/").toString()
+        val site = repository.importConfig(
+            """{"sites":[{"key":"swr_site","name":"SWR","type":1,"api":"$apiUrl"}]}""",
+        ).sites.first { it.key == "swr_site" }
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"code":1,"page":1,"pagecount":1,"total":1,"list":[{"vod_id":"1","vod_name":"旧电影"}]}""",
+            ),
+        )
+        val first = repository.categoryPage(site.id, null, page = 1, allowStaleWhileRevalidate = true)
+        assertEquals("旧电影", first.items.single().title)
+        assertEquals(1, server.requestCount)
+
+        // Advance past 5-minute fresh window (still inside 7-day stale window)
+        clock += 6 * 60_000L
+        server.enqueue(
+            MockResponse().setBody(
+                """{"code":1,"page":1,"pagecount":1,"total":1,"list":[{"vod_id":"2","vod_name":"新电影"}]}""",
+            ),
+        )
+        val stale = repository.categoryPage(site.id, null, page = 1, allowStaleWhileRevalidate = true)
+        assertTrue(stale.fromCache)
+        assertEquals("旧电影", stale.items.single().title)
+
+        // Wait briefly for background SWR revalidation to complete
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (server.requestCount < 2 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25L)
+        }
+        assertEquals(2, server.requestCount)
+
+        // Allow cache write to finalize then verify fresh hit serves updated content
+        var refreshedTitle = ""
+        val cacheDeadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < cacheDeadline) {
+            val fresh = repository.categoryPage(site.id, null, page = 1, allowStaleWhileRevalidate = false)
+            refreshedTitle = fresh.items.single().title
+            if (refreshedTitle == "新电影") break
+            Thread.sleep(25L)
+        }
+        assertEquals("新电影", refreshedTitle)
+    }
+
+    @Test
+    fun singleFlightCoalescesConcurrentRequestsForSamePage() {
+        val apiUrl = server.url("/flight/").toString()
+        val site = repository.importConfig(
+            """{"sites":[{"key":"flight_site","name":"Flight","type":1,"api":"$apiUrl"}]}""",
+        ).sites.first { it.key == "flight_site" }
+
+        server.enqueue(
+            MockResponse()
+                .setBodyDelay(150, TimeUnit.MILLISECONDS)
+                .setBody("""{"code":1,"page":1,"pagecount":1,"total":1,"list":[{"vod_id":"7","vod_name":"并发影片"}]}"""),
+        )
+
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val futures = (1..4).map {
+                pool.submit<TvBoxPage> {
+                    latch.await()
+                    repository.categoryPage(site.id, null, page = 1)
+                }
+            }
+            latch.countDown()
+            val results = futures.map { it.get(5, TimeUnit.SECONDS) }
+            assertTrue(results.all { it.items.single().title == "并发影片" })
+            assertEquals(1, server.requestCount)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun feedSourcesAreExcludedFromAggregatedWallAndGlobalSearch() {
+        val wallApi = server.url("/wall/").toString()
+        val feedApi = server.url("/feed/").toString()
+        val engine = LocalDualTrackEngine(context, tvBoxRepository = repository)
+        repository.sites().forEach { repository.removeSource(it.id) }
+        repository.importConfig(
+            """
+            {
+              "sites": [
+                {"key": "wall_cms", "name": "电影墙源", "type": 1, "api": "$wallApi", "layout": "grid"},
+                {"key": "feed_cms", "name": "短视频源", "type": 1, "api": "$feedApi", "layout": "feed"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return if (path.startsWith("/feed/")) {
+                    MockResponse().setBody("""{"code":1,"class":[],"page":1,"pagecount":1,"list":[{"vod_id":"f1","vod_name":"绝不该混入的短视频"}]}""")
+                } else {
+                    MockResponse().setBody("""{"code":1,"class":[{"type_id":"1","type_name":"电影"}],"page":1,"pagecount":1,"total":1,"list":[{"vod_id":"w1","vod_name":"正常电影"}]}""")
+                }
+            }
+        }
+
+        val wall = engine.explore()
+        assertTrue(wall.items.any { it.title == "正常电影" })
+        assertTrue(wall.items.none { it.title == "绝不该混入的短视频" })
+
+        val search = engine.search("短视频")
+        assertTrue(search.items.none { it.title == "绝不该混入的短视频" })
+    }
 }

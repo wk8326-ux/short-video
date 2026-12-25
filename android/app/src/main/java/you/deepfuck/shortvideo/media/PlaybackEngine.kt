@@ -28,6 +28,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.IOException
 import java.net.Inet4Address
@@ -621,8 +623,21 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         .setBackBuffer(15_000, true)
         .build()
 
+    private val loudnessNormalizer = LoudnessNormalizerAudioProcessor(initialEnabled = false)
+
     val player: ExoPlayer = ExoPlayer.Builder(
-        context, DefaultRenderersFactory(context).setEnableDecoderFallback(true),
+        context,
+        object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(loudnessNormalizer))
+                .build()
+        }.setEnableDecoderFallback(true),
     )
         .setLoadControl(loadControl)
         .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
@@ -729,7 +744,9 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         useDiskCache: Boolean = true,
         enableCloudAcceleration: Boolean = false,
         useRedirectCache: Boolean = enableCloudAcceleration,
+        normalizeLoudness: Boolean = false,
     ): Boolean {
+        loudnessNormalizer.enabled = normalizeLoudness
         playbackError.clear()
         val normalizedQueue = normalizeQueue(entry, queue)
         val queueIds = normalizedQueue.map(MediaEntry::id)
@@ -885,6 +902,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         enableCloudAcceleration: Boolean = false,
         useRedirectCache: Boolean = enableCloudAcceleration,
         externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
+        normalizeLoudness: Boolean = false,
     ): Boolean {
         val cleanFormat = if (isHls) {
             "m3u8"
@@ -911,6 +929,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             useDiskCache = !bypassDiskCache,
             enableCloudAcceleration = enableCloudAcceleration,
             useRedirectCache = useRedirectCache,
+            normalizeLoudness = normalizeLoudness,
         )
     }
 

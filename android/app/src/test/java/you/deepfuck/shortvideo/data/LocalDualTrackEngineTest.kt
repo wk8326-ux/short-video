@@ -697,4 +697,62 @@ class LocalDualTrackEngineTest {
             embyServer.shutdown()
         }
     }
+
+    @Test
+    fun rankSearchItemsPrioritizesExactThenPrefixThenSubstringOverNoise() {
+        val noise = V1MediaItem(
+            id = "n1",
+            title = "无关热播大片",
+            qualityTag = "4K",
+            rating = 9.5,
+            year = 2026,
+            routesCount = 5,
+            sourceBadges = listOf(V1SourceBadge("emby", "Emby服")),
+        )
+        val substring = V1MediaItem(
+            id = "s1",
+            title = "大沙丘传奇",
+            qualityTag = "4K",
+            rating = 8.8,
+            year = 2025,
+            routesCount = 3,
+            sourceBadges = listOf(V1SourceBadge("alist", "网盘")),
+        )
+        val prefixLong = V1MediaItem(
+            id = "pl1",
+            title = "沙丘：预言特别篇",
+            qualityTag = "1080P",
+            rating = 8.2,
+            year = 2025,
+            routesCount = 2,
+            sourceBadges = listOf(V1SourceBadge("tvbox", "TVBox")),
+        )
+        val prefixShort = V1MediaItem(
+            id = "ps1",
+            title = "沙丘2",
+            qualityTag = "1080P",
+            rating = 8.0,
+            year = 2024,
+            routesCount = 1,
+            sourceBadges = listOf(V1SourceBadge("tvbox", "TVBox")),
+        )
+        val exact = V1MediaItem(
+            id = "e1",
+            title = "沙丘",
+            qualityTag = "1080P",
+            rating = 7.0,
+            year = 2021,
+            routesCount = 1,
+            sourceBadges = listOf(V1SourceBadge("tvbox", "TVBox")),
+        )
+
+        val ranked = LocalDualTrackEngine.rankSearchItems(
+            items = listOf(noise, substring, prefixLong, prefixShort, exact),
+            query = "沙丘",
+        )
+        assertEquals(
+            listOf("沙丘", "沙丘2", "沙丘：预言特别篇", "大沙丘传奇", "无关热播大片"),
+            ranked.map { it.title },
+        )
+    }
 }

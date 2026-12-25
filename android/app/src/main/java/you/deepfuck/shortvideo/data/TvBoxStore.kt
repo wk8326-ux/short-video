@@ -10,9 +10,15 @@ import java.nio.file.StandardCopyOption
 import java.util.LinkedHashMap
 import org.json.JSONObject
 
+/** Internal rollback flag for enhanced TVBox caching and concurrency (no UI switch). */
+internal object TvBoxCachePolicy {
+    const val ENHANCED_CACHE_ENABLED: Boolean = true
+}
+
 /** Dedicated app-files storage. It never reads backend sessions or backend catalog tables. */
 internal class TvBoxStore(context: Context) {
     private val root = File(context.applicationContext.filesDir, "tvbox-v1")
+    private val rootKey = root.absolutePath
 
     fun config(): TvBoxConfig? = synchronized(lock) {
         read(File(root, "config.json"))?.let { value ->
@@ -63,8 +69,28 @@ internal class TvBoxStore(context: Context) {
             .put("wallView", settings.wallView.apiValue).put("muted", settings.muted).put("skin", settings.skin))
     }
 
-    fun state(sourceId: String): JSONObject = synchronized(lock) {
-        read(sourceFile(sourceId, "state.json")) ?: JSONObject()
+    fun state(sourceId: String): JSONObject {
+        val file = sourceFile(sourceId, "state.json")
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            val cacheKey = stateCacheKey(sourceId)
+            val hit = synchronized(lock) {
+                val entry = stateMemoryCache(rootKey)[cacheKey]
+                if (entry != null && fileMatches(file, entry)) entry.json else null
+            }
+            if (hit != null) return JSONObject(hit)
+            val sourceLock = sourceLockFor(sourceId)
+            return synchronized(sourceLock) {
+                read(file)?.also { parsed ->
+                    val raw = parsed.toString()
+                    synchronized(lock) {
+                        putStateMemoryCache(cacheKey, file, raw)
+                    }
+                } ?: JSONObject()
+            }
+        }
+        return synchronized(lock) {
+            read(file) ?: JSONObject()
+        }
     }
 
     fun updateState(sourceId: String, generation: Long? = null, update: (JSONObject) -> Unit) = synchronized(lock) {
@@ -72,11 +98,34 @@ internal class TvBoxStore(context: Context) {
         val file = sourceFile(sourceId, "state.json")
         val value = read(file) ?: JSONObject()
         update(value)
-        write(file, value)
+        write(file, value, syncToDisk = true)
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            putStateMemoryCache(stateCacheKey(sourceId), file, value.toString())
+        }
     }
 
-    fun cached(sourceId: String, requestUrl: String): JSONObject? = synchronized(lock) {
-        read(sourceFile(sourceId, "responses/${tvBoxDigest(requestUrl)}.json"))
+    fun cached(sourceId: String, requestUrl: String): JSONObject? {
+        val file = sourceFile(sourceId, "responses/${tvBoxDigest(requestUrl)}.json")
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            val cacheKey = responseKey(sourceId, requestUrl)
+            val hit = synchronized(lock) {
+                val entry = responseMemoryCache(rootKey)[cacheKey]
+                if (entry != null && fileMatches(file, entry)) entry.json else null
+            }
+            if (hit != null) return JSONObject(hit)
+            val sourceLock = sourceLockFor(sourceId)
+            return synchronized(sourceLock) {
+                read(file)?.also { parsed ->
+                    val raw = parsed.toString()
+                    synchronized(lock) {
+                        putResponseMemoryCache(cacheKey, file, raw)
+                    }
+                }
+            }
+        }
+        return synchronized(lock) {
+            read(file)
+        }
     }
 
     fun beginResponse(sourceId: String, requestUrl: String, generation: Long, cachedTicket: Long): Long? = synchronized(lock) {
@@ -92,28 +141,40 @@ internal class TvBoxStore(context: Context) {
         nowMs: Long,
         generation: Long,
         ticket: Long,
-    ) = synchronized(lock) {
-        if (generation != cacheGeneration) return@synchronized
+    ) {
         val responseKey = responseKey(sourceId, requestUrl)
-        val previousTicket = cacheResponseTickets[responseKey] ?: Long.MIN_VALUE
-        if (ticket < previousTicket) return@synchronized
         val file = sourceFile(sourceId, "responses/${tvBoxDigest(requestUrl)}.json")
-        write(file, JSONObject().put("savedAt", nowMs).put("ticket", ticket).put("payload", payload))
-        cacheResponseTickets[responseKey] = ticket
-
-        val index = responseCacheIndex()
-        val oldLength = index.files.remove(file.absolutePath) ?: 0L
-        index.bytes -= oldLength
-        val length = file.length()
-        index.files[file.absolutePath] = length
-        index.bytes += length
-        val iterator = index.files.entries.iterator()
-        while (index.bytes > MAX_CACHE_BYTES && iterator.hasNext()) {
-            val (path, size) = iterator.next()
-            if (File(path).delete()) {
-                index.bytes -= size
-                iterator.remove()
+        val serialized = JSONObject().put("savedAt", nowMs).put("ticket", ticket).put("payload", payload)
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            val sourceLock = sourceLockFor(sourceId)
+            synchronized(sourceLock) {
+                val allowed = synchronized(lock) {
+                    if (generation != cacheGeneration) return@synchronized false
+                    val previousTicket = cacheResponseTickets[responseKey] ?: Long.MIN_VALUE
+                    if (ticket < previousTicket) return@synchronized false
+                    true
+                }
+                if (!allowed) return@synchronized
+                write(file, serialized, syncToDisk = false)
+                val raw = serialized.toString()
+                synchronized(lock) {
+                    if (generation != cacheGeneration) return@synchronized
+                    val previousTicket = cacheResponseTickets[responseKey] ?: Long.MIN_VALUE
+                    if (ticket < previousTicket) return@synchronized
+                    cacheResponseTickets[responseKey] = ticket
+                    putResponseMemoryCache(responseKey, file, raw)
+                    updateResponseIndexAndEvictLocked(file)
+                }
             }
+            return
+        }
+        synchronized(lock) {
+            if (generation != cacheGeneration) return@synchronized
+            val previousTicket = cacheResponseTickets[responseKey] ?: Long.MIN_VALUE
+            if (ticket < previousTicket) return@synchronized
+            write(file, serialized, syncToDisk = true)
+            cacheResponseTickets[responseKey] = ticket
+            updateResponseIndexAndEvictLocked(file)
         }
     }
 
@@ -130,8 +191,11 @@ internal class TvBoxStore(context: Context) {
         val file = sourceFile(sourceId, "state.json")
         val value = read(file) ?: JSONObject()
         update(value)
-        write(file, value)
+        write(file, value, syncToDisk = !TvBoxCachePolicy.ENHANCED_CACHE_ENABLED)
         stateResponseTickets[key] = ticket
+        if (TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            putStateMemoryCache(stateCacheKey(sourceId), file, value.toString())
+        }
         true
     }
 
@@ -141,10 +205,12 @@ internal class TvBoxStore(context: Context) {
         cacheGeneration += 1L
         cacheResponseTickets.clear()
         stateResponseTickets.clear()
+        responseMemoryCaches.remove(rootKey)
+        stateMemoryCaches.remove(rootKey)
         responseFiles().forEach { file ->
             if (!file.delete()) throw java.io.IOException("无法清理 TVBox 缓存")
         }
-        responseIndexes.remove(root.absolutePath)
+        responseIndexes.remove(rootKey)
         File(root, "sources").listFiles().orEmpty().forEach { directory ->
             val file = File(directory, "state.json")
             val state = read(file) ?: return@forEach
@@ -162,6 +228,12 @@ internal class TvBoxStore(context: Context) {
 
 
     fun clearCategoriesCache(sourceIds: Collection<String>? = null) = synchronized(lock) {
+        val stateMem = stateMemoryCaches[rootKey]
+        if (sourceIds == null) {
+            stateMem?.clear()
+        } else {
+            sourceIds.forEach { stateMem?.remove(stateCacheKey(it)) }
+        }
         val directories = if (sourceIds == null) {
             File(root, "sources").listFiles().orEmpty().toList()
         } else {
@@ -175,13 +247,58 @@ internal class TvBoxStore(context: Context) {
         }
     }
 
+    private fun updateResponseIndexAndEvictLocked(file: File) {
+        val index = responseCacheIndex()
+        val oldLength = index.files.remove(file.absolutePath) ?: 0L
+        index.bytes -= oldLength
+        val length = file.length()
+        index.files[file.absolutePath] = length
+        index.bytes += length
+        val memCache = responseMemoryCaches[rootKey]
+        val iterator = index.files.entries.iterator()
+        while (index.bytes > MAX_CACHE_BYTES && iterator.hasNext()) {
+            val (path, size) = iterator.next()
+            if (File(path).delete()) {
+                index.bytes -= size
+                iterator.remove()
+                memCache?.entries?.removeIf { it.value.filePath == path }
+            }
+        }
+    }
+
     private fun responseFiles(): List<File> = File(root, "sources").listFiles().orEmpty().flatMap { source ->
         File(source, "responses").listFiles().orEmpty().filter { it.isFile }.toList()
     }
 
     private fun responseKey(sourceId: String, requestUrl: String) = "$sourceId/${tvBoxDigest(requestUrl)}"
 
-    private fun responseCacheIndex(): ResponseCacheIndex = responseIndexes.getOrPut(root.absolutePath) {
+    private fun stateCacheKey(sourceId: String) = "$rootKey::$sourceId"
+
+    private fun sourceLockFor(sourceId: String): Any =
+        sourceLocks.computeIfAbsent("$rootKey::$sourceId") { Any() }
+
+    private fun fileMatches(file: File, entry: CachedFileEntry): Boolean =
+        file.exists() && file.lastModified() == entry.lastModifiedMs && file.length() == entry.length
+
+    private fun putResponseMemoryCache(key: String, file: File, json: String) {
+        responseMemoryCache(rootKey)[key] = CachedFileEntry(
+            filePath = file.absolutePath,
+            lastModifiedMs = file.lastModified(),
+            length = file.length(),
+            json = json,
+        )
+    }
+
+    private fun putStateMemoryCache(key: String, file: File, json: String) {
+        stateMemoryCache(rootKey)[key] = CachedFileEntry(
+            filePath = file.absolutePath,
+            lastModifiedMs = file.lastModified(),
+            length = file.length(),
+            json = json,
+        )
+    }
+
+    private fun responseCacheIndex(): ResponseCacheIndex = responseIndexes.getOrPut(rootKey) {
         val files = LinkedHashMap<String, Long>()
         responseFiles().sortedBy { it.lastModified() }.forEach { files[it.absolutePath] = it.length() }
         ResponseCacheIndex(files, files.values.sum())
@@ -198,13 +315,13 @@ internal class TvBoxStore(context: Context) {
         }
     }
 
-    private fun write(file: File, value: JSONObject) {
+    private fun write(file: File, value: JSONObject, syncToDisk: Boolean = true) {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs()) { "Cannot create TVBox storage directory" }
         val temporary = Files.createTempFile(file.parentFile!!.toPath(), file.name, ".tmp")
         try {
             FileOutputStream(temporary.toFile()).use { stream ->
                 stream.write(value.toString().toByteArray(Charsets.UTF_8))
-                stream.fd.sync()
+                if (syncToDisk) stream.fd.sync()
             }
             try {
                 Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -219,13 +336,41 @@ internal class TvBoxStore(context: Context) {
     companion object {
         // Separate repositories for the same application must not overwrite one another's local changes.
         private val lock = Any()
+        private val sourceLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
         private var cacheGeneration = 0L
         private var nextResponseTicket = 0L
         private val cacheResponseTickets = mutableMapOf<String, Long>()
         private val stateResponseTickets = mutableMapOf<String, Long>()
         private val responseIndexes = mutableMapOf<String, ResponseCacheIndex>()
+        private val responseMemoryCaches = mutableMapOf<String, LinkedHashMap<String, CachedFileEntry>>()
+        private val stateMemoryCaches = mutableMapOf<String, LinkedHashMap<String, CachedFileEntry>>()
         private const val MAX_CACHE_BYTES = 32L * 1024 * 1024
+        private const val MAX_RESPONSE_MEM_ENTRIES = 96
+        private const val MAX_STATE_MEM_ENTRIES = 32
+
+        private fun responseMemoryCache(rootKey: String): LinkedHashMap<String, CachedFileEntry> =
+            responseMemoryCaches.getOrPut(rootKey) {
+                object : LinkedHashMap<String, CachedFileEntry>(32, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedFileEntry>): Boolean =
+                        size > MAX_RESPONSE_MEM_ENTRIES
+                }
+            }
+
+        private fun stateMemoryCache(rootKey: String): LinkedHashMap<String, CachedFileEntry> =
+            stateMemoryCaches.getOrPut(rootKey) {
+                object : LinkedHashMap<String, CachedFileEntry>(16, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedFileEntry>): Boolean =
+                        size > MAX_STATE_MEM_ENTRIES
+                }
+            }
     }
+
+    private data class CachedFileEntry(
+        val filePath: String,
+        val lastModifiedMs: Long,
+        val length: Long,
+        val json: String,
+    )
 
     private data class ResponseCacheIndex(val files: LinkedHashMap<String, Long>, var bytes: Long)
 }

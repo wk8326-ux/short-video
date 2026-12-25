@@ -506,7 +506,11 @@ data class V1MediaSource(
                 host = obj.optString("host", ""),
                 port = portVal,
                 username = obj.optString("username", ""),
-                layout = if (obj.optString("layout", "grid").trim().equals("feed", ignoreCase = true)) "feed" else "grid",
+                layout = when (obj.optString("layout", "grid").trim().lowercase()) {
+                    "feed" -> "feed"
+                    "live" -> "live"
+                    else -> "grid"
+                },
             )
         }
     }

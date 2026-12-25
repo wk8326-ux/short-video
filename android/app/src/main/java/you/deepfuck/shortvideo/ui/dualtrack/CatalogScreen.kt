@@ -63,8 +63,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -140,18 +142,8 @@ internal fun CatalogScreen(
     val activeSource = remember(enabledSources, selectedSourceId) {
         selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
     }
-    var sourceMenuExpanded by remember { mutableStateOf(false) }
     var channelMenuExpanded by remember { mutableStateOf(false) }
     var filterSheetOpen by remember { mutableStateOf(false) }
-    var logoRotationTarget by remember { mutableFloatStateOf(0f) }
-    val logoRotation by animateFloatAsState(
-        targetValue = logoRotationTarget,
-        animationSpec = tween(
-            durationMillis = DualTrackMotion.LOGO_TURN_DURATION_MS,
-            easing = DualTrackMotion.LogoPowerEasing,
-        ),
-        label = "brand_logo_rotation",
-    )
     val maxChannelMenuHeight = (LocalConfiguration.current.screenHeightDp * 0.68f).dp
 
     val uniqueCategories = remember(categoryItems) {
@@ -203,119 +195,12 @@ internal fun CatalogScreen(
                 .height(50.dp)
                 .padding(horizontal = 14.dp),
         ) {
-            Box(modifier = Modifier.align(Alignment.CenterStart)) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .bounceClickable(pressedScale = 0.90f, haptic = true) { sourceMenuExpanded = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    BrandEDotLogo(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .graphicsLayer { rotationZ = logoRotation },
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = sourceMenuExpanded,
-                    onDismissRequest = { sourceMenuExpanded = false },
-                    modifier = Modifier.background(colors.bgCard),
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "全部聚合",
-                                color = if (activeSource == null) colors.accent else colors.textPrimary,
-                                fontWeight = if (activeSource == null) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                        },
-                        trailingIcon = if (activeSource == null) {
-                            {
-                                Icon(
-                                    imageVector = Icons.Outlined.Check,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        onClick = {
-                            sourceMenuExpanded = false
-                            if (activeSource != null) logoRotationTarget += 360f
-                            onSelectSource(null)
-                        },
-                    )
-                    enabledSources.forEach { src ->
-                        val selected = activeSource?.id == src.id
-                        val isAlist = src.provider == "alist" || src.provider == "openlist"
-                        val isEmby = src.provider == "emby"
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = src.name,
-                                        color = if (selected) colors.accent else colors.textPrimary,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(
-                                                when {
-                                                    isAlist -> colors.accentSoft
-                                                    isEmby -> colors.warnSoft
-                                                    else -> colors.okSoft
-                                                },
-                                            )
-                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                    ) {
-                                        Text(
-                                            text = when {
-                                                isAlist -> "AList"
-                                                isEmby -> "Emby"
-                                                else -> "TVBox"
-                                            },
-                                            color = when {
-                                                isAlist -> colors.accent
-                                                isEmby -> colors.warn
-                                                else -> colors.ok
-                                            },
-                                            fontSize = 10.sp,
-                                        )
-                                    }
-                                }
-                            },
-                            trailingIcon = if (selected) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            onClick = {
-                                sourceMenuExpanded = false
-                                if (activeSource?.id != src.id) logoRotationTarget += 360f
-                                onSelectSource(src.id)
-                            },
-                        )
-                    }
-                }
-            }
+            SourceSwitcherButtonAndMenu(
+                sources = sources,
+                selectedSourceId = selectedSourceId,
+                onSelectSource = onSelectSource,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
 
             BrandFuckQuickPlayBadge(
                 loading = randomPlayLoading,
@@ -820,6 +705,296 @@ internal fun CatalogScreen(
             }
         }
     }
+}
+
+/**
+ * Shared top-left brand logo source switcher used by both Movie Wall and Short-Video Browser.
+ * - Uses a slower, delayed 360° spin so the user catches the motion when focus returns after picking a source.
+ * - Separates sources into "影视墙" and "短视频流" sections.
+ * - Clips long source names with a smooth horizontal right-fade mask so badges and checkmarks stay clean.
+ */
+@Composable
+internal fun SourceSwitcherButtonAndMenu(
+    sources: List<V1MediaSource>,
+    selectedSourceId: String?,
+    onSelectSource: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalDualTrackColors.current
+    val scope = rememberCoroutineScope()
+    val enabledSources = remember(sources) { sources.filter { it.enabled } }
+    val wallSources = remember(enabledSources) { enabledSources.filter { it.layout != "feed" && it.layout != "live" } }
+    val feedSources = remember(enabledSources) { enabledSources.filter { it.layout == "feed" } }
+    val liveSources = remember(enabledSources) { enabledSources.filter { it.layout == "live" } }
+    val activeSource = remember(enabledSources, selectedSourceId) {
+        selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
+    }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var logoRotationTarget by remember { mutableFloatStateOf(0f) }
+    val logoRotation by animateFloatAsState(
+        targetValue = logoRotationTarget,
+        animationSpec = tween(
+            durationMillis = DualTrackMotion.LOGO_TURN_DURATION_MS,
+            easing = DualTrackMotion.LogoPowerEasing,
+        ),
+        label = "brand_logo_rotation",
+    )
+
+    fun triggerSpinDelayed() {
+        scope.launch {
+            delay(DualTrackMotion.LOGO_TURN_DELAY_MS)
+            logoRotationTarget += 360f
+        }
+    }
+
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .bounceClickable(pressedScale = 0.90f, haptic = true) { menuExpanded = true },
+            contentAlignment = Alignment.Center,
+        ) {
+            BrandEDotLogo(
+                modifier = Modifier
+                    .size(26.dp)
+                    .graphicsLayer { rotationZ = logoRotation },
+            )
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            modifier = Modifier
+                .background(colors.bgCard)
+                .widthIn(min = 216.dp, max = 256.dp),
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "全部聚合",
+                            color = if (activeSource == null) colors.accent else colors.textPrimary,
+                            fontWeight = if (activeSource == null) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.bgPanel)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "影视墙",
+                                color = colors.textTertiary,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+                },
+                trailingIcon = if (activeSource == null) {
+                    {
+                        Icon(
+                            imageVector = Icons.Outlined.Check,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
+                onClick = {
+                    menuExpanded = false
+                    if (activeSource != null) triggerSpinDelayed()
+                    onSelectSource(null)
+                },
+            )
+
+            if (wallSources.isNotEmpty()) {
+                HorizontalDivider(
+                    color = colors.borderSubtle,
+                    modifier = Modifier.padding(vertical = 2.dp),
+                )
+                Text(
+                    text = "影视墙",
+                    color = colors.textTertiary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+                wallSources.forEach { src ->
+                    val selected = activeSource?.id == src.id
+                    val isAlist = src.provider == "alist" || src.provider == "openlist"
+                    val isEmby = src.provider == "emby"
+                    val badgeLabel = when {
+                        isAlist -> "AList"
+                        isEmby -> "Emby"
+                        else -> "TVBox"
+                    }
+                    val badgeBg = when {
+                        isAlist -> colors.accentSoft
+                        isEmby -> colors.warnSoft
+                        else -> colors.okSoft
+                    }
+                    val badgeFg = when {
+                        isAlist -> colors.accent
+                        isEmby -> colors.warn
+                        else -> colors.ok
+                    }
+                    SourceSwitcherMenuRow(
+                        name = src.name,
+                        badgeLabel = badgeLabel,
+                        badgeBg = badgeBg,
+                        badgeFg = badgeFg,
+                        selected = selected,
+                        onClick = {
+                            menuExpanded = false
+                            if (!selected) triggerSpinDelayed()
+                            onSelectSource(src.id)
+                        },
+                    )
+                }
+            }
+
+            if (feedSources.isNotEmpty()) {
+                HorizontalDivider(
+                    color = colors.borderSubtle,
+                    modifier = Modifier.padding(vertical = 2.dp),
+                )
+                Text(
+                    text = "短视频流",
+                    color = colors.textTertiary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+                feedSources.forEach { src ->
+                    val selected = activeSource?.id == src.id
+                    SourceSwitcherMenuRow(
+                        name = src.name,
+                        badgeLabel = "短视频",
+                        badgeBg = colors.accentSoft,
+                        badgeFg = colors.accent,
+                        selected = selected,
+                        onClick = {
+                            menuExpanded = false
+                            if (!selected) triggerSpinDelayed()
+                            onSelectSource(src.id)
+                        },
+                    )
+                }
+            }
+
+            if (liveSources.isNotEmpty()) {
+                HorizontalDivider(
+                    color = colors.borderSubtle,
+                    modifier = Modifier.padding(vertical = 2.dp),
+                )
+                Text(
+                    text = "纯净直播",
+                    color = colors.textTertiary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+                liveSources.forEach { src ->
+                    val selected = activeSource?.id == src.id
+                    SourceSwitcherMenuRow(
+                        name = src.name,
+                        badgeLabel = "直播",
+                        badgeBg = colors.okSoft,
+                        badgeFg = colors.ok,
+                        selected = selected,
+                        onClick = {
+                            menuExpanded = false
+                            if (!selected) triggerSpinDelayed()
+                            onSelectSource(src.id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceSwitcherMenuRow(
+    name: String,
+    badgeLabel: String,
+    badgeBg: Color,
+    badgeFg: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalDualTrackColors.current
+    DropdownMenuItem(
+        text = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = name,
+                        color = if (selected) colors.accent else colors.textPrimary,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    // Subtle right-edge fade mask for long source names (matches sleek compact menu aesthetic)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(22.dp)
+                            .height(20.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color.Transparent, colors.bgCard),
+                                ),
+                            ),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(badgeBg)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        color = badgeFg,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        },
+        trailingIcon = if (selected) {
+            {
+                Icon(
+                    imageVector = Icons.Outlined.Check,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        } else {
+            null
+        },
+        onClick = onClick,
+    )
 }
 
 @Composable

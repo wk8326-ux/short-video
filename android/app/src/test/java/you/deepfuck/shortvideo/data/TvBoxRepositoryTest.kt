@@ -527,6 +527,71 @@ class TvBoxRepositoryTest {
         return displayed
     }
 
+    @Test
+    fun livePageParsesRoomsCategoriesAndRelativeEmbedUrls() {
+        val liveConfig = JSONObject().put(
+            "sites",
+            JSONArray().put(
+                JSONObject()
+                    .put("key", "swag_live_t4")
+                    .put("name", "SWAG 纯净直播")
+                    .put("type", 4)
+                    .put("api", server.url("/swag_live/").toString())
+                    .put("layout", "live"),
+            ),
+        ).toString()
+        repository.importConfig(liveConfig)
+        val liveSite = repository.sites().first { it.key == "swag_live_t4" }
+        assertEquals("live", liveSite.layout)
+
+        enqueue(
+            JSONObject()
+                .put("page", 1)
+                .put("pagecount", 3)
+                .put("total", 60)
+                .put(
+                    "class",
+                    JSONArray()
+                        .put(JSONObject().put("type_id", "hot").put("type_name", "热度"))
+                        .put(JSONObject().put("type_id", "rec").put("type_name", "推荐")),
+                )
+                .put(
+                    "list",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("vod_id", "69f1234567890abcdef12345")
+                            .put("vod_name", "水蜜桃")
+                            .put("vod_pic", "/swag_live/api/img?u=https%3A%2F%2Fpublic.swag.live%2Fa.jpg")
+                            .put("vod_remarks", "免费 · 157 人")
+                            .put("vod_content", "聊天唱歌")
+                            .put("live_engine", "webview_agora")
+                            .put("live_embed_url", "/swag_live/embed")
+                            .put("live_viewers", 157)
+                            .put("live_username", "peach")
+                            .put("live_provider", "agora"),
+                    ),
+                ),
+        )
+
+        val livePage = repository.livePage(liveSite.id, page = 1, categoryId = "hot", query = "蜜桃")
+        val request = server.takeRequest()
+        assertEquals("1", request.requestUrl?.queryParameter("pg"))
+        assertEquals("hot", request.requestUrl?.queryParameter("t"))
+        assertEquals("蜜桃", request.requestUrl?.queryParameter("wd"))
+
+        assertEquals(listOf("hot", "rec"), livePage.categories.map { it.id })
+        assertEquals(1, livePage.page)
+        assertEquals(3, livePage.pageCount)
+        val room = livePage.rooms.single()
+        assertEquals("69f1234567890abcdef12345", room.id)
+        assertEquals("水蜜桃", room.name)
+        assertEquals("聊天唱歌", room.title)
+        assertEquals(157, room.viewers)
+        assertEquals("web", room.engine)
+        assertEquals(server.url("/swag_live/embed").toString(), room.embedUrl)
+        assertEquals(server.url("/swag_live/api/img?u=https%3A%2F%2Fpublic.swag.live%2Fa.jpg").toString(), room.avatarUrl)
+    }
+
     private fun newRepository() = TvBoxRepository(context, client, nowMs = { clock })
 
     private fun configuration(): String = JSONObject().put("sites", JSONArray()

@@ -131,3 +131,25 @@ data class TvBoxFeedPage(
     val categories: List<TvBoxCategory>,
     val items: List<TvBoxFeedItem>,
 )
+
+data class TvBoxLiveRoom(
+    val id: String,
+    val name: String,
+    val avatarUrl: String,
+    val title: String,
+    val remarks: String,
+    val engine: String = "web",
+    val embedUrl: String = "",
+    val playUrl: String = "",
+    val viewers: Int = 0,
+    val username: String = "",
+    val provider: String = "",
+)
+
+data class TvBoxLivePage(
+    val sourceId: String,
+    val page: Int,
+    val pageCount: Int,
+    val categories: List<TvBoxCategory>,
+    val rooms: List<TvBoxLiveRoom>,
+)
