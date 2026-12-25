@@ -207,11 +207,18 @@ internal fun chooseNextFallbackRoute(
 internal fun resolvePreferredRouteId(
     routes: List<V1MediaRoute>,
     savedRouteId: String?,
+    permanentRouteName: String? = null,
 ): String? {
     if (routes.isEmpty()) return null
     if (!savedRouteId.isNullOrBlank()) {
         val saved = routes.firstOrNull { it.routeId == savedRouteId }
         if (saved != null && !saved.isOpenCircuit) return saved.routeId
+    }
+    if (!permanentRouteName.isNullOrBlank()) {
+        val perm = routes.firstOrNull {
+            !it.isEmbyTrack && !it.isOpenCircuit && it.shortName.equals(permanentRouteName.trim(), ignoreCase = true)
+        }
+        if (perm != null) return perm.routeId
     }
     return (routes.firstOrNull { !it.isOpenCircuit } ?: routes.first()).routeId
 }
@@ -227,8 +234,19 @@ class DualTrackViewModel internal constructor(
     private val preferences = PlaybackPreferences(appContext)
     val engine: LocalDualTrackEngine = injectedEngine ?: LocalDualTrackEngine(appContext)
     val playback: PlaybackEngine = PlaybackEngineProvider.get(appContext)
-    val feedPool: FeedPlaybackPool by lazy { FeedPlaybackPool(appContext) }
+    val feedPool: FeedPlaybackPool by lazy {
+        FeedPlaybackPool(
+            context = appContext,
+            preferredRouteNameProvider = { srcId -> engine.preferredRouteName("feed:$srcId") },
+            onRouteSucceeded = { srcId, routeName ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { engine.savePreferredRouteName("feed:$srcId", routeName) }
+                }
+            },
+        )
+    }
     private var feedPoolInitialized = false
+    private var lastSavedPermanentRouteKey: String? = null
     val imageLoader: ImageLoader = engine.createImageLoader(appContext)
 
     private val workManager: WorkManager by lazy {
@@ -350,7 +368,7 @@ class DualTrackViewModel internal constructor(
                     val detailNow = current.detail
                     val activeRoute = detailNow?.routes?.firstOrNull { it.routeId == current.selectedRouteId }
                     if (detailNow != null && activeRoute != null &&
-                        (activeRoute.isEmbyTrack || activeRoute.isAlistTrack) &&
+                        (activeRoute.isEmbyTrack || activeRoute.isAlistTrack || activeRoute.provider == "tvbox") &&
                         remainingMs in 1L..60_000L &&
                         current.playerEpisode < activeRoute.episodes.size
                     ) {
@@ -359,6 +377,26 @@ class DualTrackViewModel internal constructor(
                         if (lastNextEpPrewarmKey != nextKey) {
                             lastNextEpPrewarmKey = nextKey
                             prewarmPlayback(detailNow, activeRoute.routeId, nextEp)
+                        }
+                    }
+                }
+
+                // Permanently remember last working TVBox route name per source (never touches Emby/AList)
+                if (snap.isPlaying && snap.error == null) {
+                    val detailNow = current.detail
+                    val activeRoute = detailNow?.routes?.firstOrNull { it.routeId == current.selectedRouteId }
+                    if (detailNow != null && activeRoute != null &&
+                        !activeRoute.isEmbyTrack && !activeRoute.isAlistTrack &&
+                        detailNow.routes.size > 1 &&
+                        activeRoute.sourceId.isNotBlank() && activeRoute.shortName.isNotBlank()
+                    ) {
+                        val prefKey = "tvbox:${activeRoute.sourceId}"
+                        val dedupeKey = "$prefKey=${activeRoute.shortName}"
+                        if (lastSavedPermanentRouteKey != dedupeKey) {
+                            lastSavedPermanentRouteKey = dedupeKey
+                            viewModelScope.launch(Dispatchers.IO) {
+                                runCatching { engine.savePreferredRouteName(prefKey, activeRoute.shortName) }
+                            }
                         }
                     }
                 }
@@ -1191,11 +1229,18 @@ class DualTrackViewModel internal constructor(
                     engine.detail(item.id, fallbackItem = item)
                 }
                 val historyRec = mutableState.value.history.firstOrNull { it.itemId == item.id }
+                val tvBoxSourceId = detail.routes.firstOrNull { !it.isEmbyTrack && !it.isAlistTrack }?.sourceId
+                val permanentRouteName = if (!tvBoxSourceId.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) { engine.preferredRouteName("tvbox:$tvBoxSourceId") }
+                } else {
+                    null
+                }
                 val routeId = resolvePreferredRouteId(
                     routes = detail.routes,
                     savedRouteId = autoPlayRecord?.routeId
                         ?: historyRec?.routeId
                         ?: preferences.dualTrackSelectedRoute(item.id),
+                    permanentRouteName = permanentRouteName,
                 )
                 mutableState.update {
                     it.copy(
@@ -1388,10 +1433,8 @@ class DualTrackViewModel internal constructor(
         val targetRoute = routeId?.let { id -> detail.routes.firstOrNull { it.routeId == id } }
             ?: detail.routes.firstOrNull { !it.isOpenCircuit }
             ?: return
-        if (!targetRoute.isEmbyTrack && !targetRoute.isAlistTrack) {
-            cancelPrewarm()
-            return
-        }
+        val isCloudTrack = targetRoute.isEmbyTrack || targetRoute.isAlistTrack ||
+            targetRoute.routeId.startsWith("emby:") || targetRoute.routeId.startsWith("alist:")
         val safeEp = episode.coerceIn(1, targetRoute.episodes.size.coerceAtLeast(1))
         val newKey = "${detail.item.id}|${targetRoute.routeId}|$safeEp"
         if (newKey == prewarmKey && prewarmDeferred?.isActive == true) return
@@ -1406,9 +1449,28 @@ class DualTrackViewModel internal constructor(
                     routeId = targetRoute.routeId,
                     episode = safeEp,
                 )
-                val isCloudTrack = targetRoute.isEmbyTrack || targetRoute.isAlistTrack ||
-                    targetRoute.routeId.startsWith("emby:") || targetRoute.routeId.startsWith("alist:")
-                if (info.isHls || !isCloudTrack) {
+                if (!isCloudTrack) {
+                    // TVBox: resolve + pre-cache first HLS segment or MP4 head into SimpleCache for snappy start
+                    if (prewarmKey == newKey) {
+                        mutableState.update { it.copy(prewarmStage = V1PrewarmStage.RESOLVING_302) }
+                    }
+                    prewarmStreamJob = viewModelScope.launch(Dispatchers.IO) {
+                        val ok = runCatching {
+                            playback.prewarmStreamUrl(
+                                url = info.mediaUrl,
+                                headers = info.playbackHeaders,
+                                isHls = info.isHls,
+                                prewarmHotHead = false,
+                                cacheFirstSegment = true,
+                            )
+                        }.isSuccess
+                        if (prewarmKey == newKey) {
+                            mutableState.update {
+                                it.copy(prewarmStage = if (ok) V1PrewarmStage.READY else V1PrewarmStage.FAILED)
+                            }
+                        }
+                    }
+                } else if (info.isHls) {
                     if (prewarmKey == newKey) {
                         mutableState.update { it.copy(prewarmStage = V1PrewarmStage.READY) }
                     }
@@ -1529,7 +1591,8 @@ class DualTrackViewModel internal constructor(
                     headers = info.playbackHeaders,
                     autoPlay = true,
                     format = info.format,
-                    bypassDiskCache = true,
+                    // Emby/AList keep bypassDiskCache=true untouched; TVBox uses SimpleCache to hit prewarmed head
+                    bypassDiskCache = isCloudTrack,
                     enableCloudAcceleration = useCloudAcceleration,
                     useRedirectCache = useRedirectCache,
                     externalSubtitles = info.externalSubtitles,
@@ -2480,7 +2543,17 @@ class DualTrackViewModel internal constructor(
                         ),
                     )
                 }
-                preselectAndPrewarmRandomFeedItem(uniqueItems)
+                preselectAndPrewarmRandomFeedItem(uniqueItems, sourceId)
+                // Aggressively prefetch page 2 in background so waterfall scrolling hits cache immediately
+                if (res.page < res.pageCount && uniqueItems.isNotEmpty()) {
+                    engine.prefetchTvBoxFeedPage(
+                        sourceId = sourceId,
+                        nextPage = res.page + 1,
+                        categoryId = categoryId,
+                        query = query.trim(),
+                        shuffle = res.shuffle,
+                    )
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -2499,7 +2572,7 @@ class DualTrackViewModel internal constructor(
         }
     }
 
-    private fun preselectAndPrewarmRandomFeedItem(items: List<TvBoxFeedItem>) {
+    private fun preselectAndPrewarmRandomFeedItem(items: List<TvBoxFeedItem>, sourceId: String = mutableState.value.feed.sourceId) {
         val playableIndices = items.indices.filter { items[it].playUrl.isNotBlank() }
         if (playableIndices.isEmpty()) {
             preselectedRandomFeedIndex = -1
@@ -2512,7 +2585,9 @@ class DualTrackViewModel internal constructor(
         }
         val chosenIndex = filtered.random()
         preselectedRandomFeedIndex = chosenIndex
-        ensureFeedPool().prewarmSingleForBrowser(items[chosenIndex])
+        // Aggressively prewarm first 3 visible waterfall cards + the random pick concurrently
+        val targets = (items.take(3) + items[chosenIndex]).distinctBy { it.id }
+        ensureFeedPool().prewarmBatchForBrowser(targets, sourceId)
     }
 
     fun playRandomFromCurrentFeed() {
@@ -2556,8 +2631,8 @@ class DualTrackViewModel internal constructor(
             )
         }
         ensureFeedPool().setSpeed(f.speed)
-        ensureFeedPool().playAt(f.items, index)
-        if (index >= f.items.size - 5 && f.hasMore && !f.loadingMore) {
+        ensureFeedPool().playAt(f.items, index, sourceId = f.sourceId)
+        if (index >= f.items.size - 8 && f.hasMore && !f.loadingMore) {
             loadMoreFeed()
         }
     }
@@ -2578,8 +2653,8 @@ class DualTrackViewModel internal constructor(
                 )
             }
         }
-        ensureFeedPool().playAt(f.items, index)
-        if (index >= f.items.size - 5 && f.hasMore && !f.loadingMore) {
+        ensureFeedPool().playAt(f.items, index, sourceId = f.sourceId)
+        if (index >= f.items.size - 8 && f.hasMore && !f.loadingMore) {
             loadMoreFeed()
         }
     }
@@ -2587,7 +2662,7 @@ class DualTrackViewModel internal constructor(
     fun retryFeedItem(index: Int) {
         val f = mutableState.value.feed
         if (index !in f.items.indices) return
-        ensureFeedPool().playAt(f.items, index, forceReload = true)
+        ensureFeedPool().playAt(f.items, index, forceReload = true, sourceId = f.sourceId)
     }
 
     fun closeFeedPlayer() {
@@ -2655,6 +2730,15 @@ class DualTrackViewModel internal constructor(
                             shuffle = res.shuffle.ifBlank { f.shuffle },
                             loadingMore = false,
                         ),
+                    )
+                }
+                if (res.page < res.pageCount && res.items.isNotEmpty()) {
+                    engine.prefetchTvBoxFeedPage(
+                        sourceId = targetSourceId,
+                        nextPage = res.page + 1,
+                        categoryId = activeCategoryId,
+                        query = activeQuery,
+                        shuffle = res.shuffle.ifBlank { activeShuffle },
                     )
                 }
             } catch (error: CancellationException) {

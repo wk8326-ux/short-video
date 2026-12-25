@@ -1653,6 +1653,14 @@ class LocalDualTrackEngine(
         store.clearHistory()
     }
 
+    // ===== Permanent Route Preferences =====
+
+    fun preferredRouteName(prefKey: String): String? = store.preferredRouteName(prefKey)
+
+    fun savePreferredRouteName(prefKey: String, routeName: String) {
+        store.savePreferredRouteName(prefKey, routeName)
+    }
+
     // ===== Images & Cache =====
 
     fun resolveImageUrl(rawUrl: String?, @Suppress("UNUSED_PARAMETER") widthHint: Int = 540): String {
@@ -1776,13 +1784,33 @@ class LocalDualTrackEngine(
         categoryId: String = "",
         query: String = "",
         shuffle: String = "",
+        forceRefresh: Boolean = false,
+        allowStaleWhileRevalidate: Boolean = true,
     ): TvBoxFeedPage = tvBoxRepository.feedPage(
         sourceId = sourceId,
         page = page,
         categoryId = categoryId,
         query = query,
         shuffle = shuffle,
+        forceRefresh = forceRefresh,
+        allowStaleWhileRevalidate = allowStaleWhileRevalidate,
     )
+
+    fun prefetchTvBoxFeedPage(
+        sourceId: String,
+        nextPage: Int,
+        categoryId: String = "",
+        query: String = "",
+        shuffle: String = "",
+    ) {
+        tvBoxRepository.prefetchNextFeedPage(
+            sourceId = sourceId,
+            nextPage = nextPage,
+            categoryId = categoryId,
+            query = query,
+            shuffle = shuffle,
+        )
+    }
 
     fun loadTvBoxLivePage(
         sourceId: String,

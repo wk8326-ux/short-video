@@ -938,9 +938,15 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         headers: Map<String, String> = emptyMap(),
         isHls: Boolean = false,
         prewarmHotHead: Boolean = false,
+        cacheFirstSegment: Boolean = false,
     ) {
-        if (url.isBlank() || isHls) return
+        if (url.isBlank()) return
         val originHttp = url.toHttpUrlOrNull() ?: return
+        if (cacheFirstSegment) {
+            prewarmToDiskCache(url, headers, isHls)
+            return
+        }
+        if (isHls) return
         val resolved = streamRedirectResolver.resolve(url, headers, forceRefresh = false)
         if (!prewarmHotHead) return
         val targetHttp = resolved.toHttpUrlOrNull() ?: originHttp
@@ -950,6 +956,85 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             headers = headers,
         )
         multiRangeDataSourceFactory.prewarmHotHead(resolved, filteredHeaders)
+    }
+
+    private fun prewarmToDiskCache(
+        url: String,
+        headers: Map<String, String>,
+        isHls: Boolean,
+    ) {
+        val targetUrl = if (isHls || StreamRedirectResolver.isHlsUrl(url)) {
+            resolveFirstHlsMediaSegment(url, headers, depth = 0) ?: return
+        } else {
+            streamRedirectResolver.resolve(url, headers, forceRefresh = false)
+        }
+        val factory = if (headers.isEmpty()) {
+            cacheDataSourceFactory
+        } else {
+            CacheDataSource.Factory()
+                .setCache(cache)
+                .setCacheKeyFactory(cacheKeyFactory)
+                .setUpstreamDataSourceFactory(
+                    OkHttpDataSource.Factory(httpClient)
+                        .setUserAgent(STREAM_USER_AGENT)
+                        .setDefaultRequestProperties(headers),
+                )
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        }
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(targetUrl))
+            .setPosition(0L)
+            .setLength(TVBOX_PREWARM_HEAD_BYTES)
+            .setHttpRequestHeaders(headers)
+            .build()
+        val writer = CacheWriter(factory.createDataSource(), dataSpec, null, null)
+        activeCacheWriter?.cancel()
+        activeCacheWriter = writer
+        try {
+            writer.cache()
+        } catch (_: Throwable) {
+        } finally {
+            if (activeCacheWriter === writer) activeCacheWriter = null
+        }
+    }
+
+    private fun resolveFirstHlsMediaSegment(
+        playlistUrl: String,
+        headers: Map<String, String>,
+        depth: Int,
+    ): String? {
+        if (depth > 2) return null
+        val baseHttp = playlistUrl.toHttpUrlOrNull() ?: return null
+        val reqBuilder = Request.Builder()
+            .url(baseHttp)
+            .header("User-Agent", STREAM_USER_AGENT)
+            .get()
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        val lines = runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                body.charStream().buffered().use { reader ->
+                    buildList {
+                        var count = 0
+                        while (count < 120) {
+                            val line = reader.readLine() ?: break
+                            add(line.trim())
+                            count++
+                        }
+                    }
+                }
+            }
+        }.getOrNull() ?: return null
+        val firstRef = lines.firstOrNull { it.isNotEmpty() && !it.startsWith('#') } ?: return null
+        val resolved = baseHttp.resolve(firstRef)?.toString() ?: return null
+        return if (StreamRedirectResolver.isHlsUrl(resolved)) {
+            resolveFirstHlsMediaSegment(resolved, headers, depth + 1)
+        } else {
+            resolved
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -1466,6 +1551,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         const val MOVIE_PREFIX_BYTES = 24L * 1024 * 1024
         const val LARGE_MOVIE_PREFIX_BYTES = 32L * 1024 * 1024
         const val LARGE_MOVIE_SIZE_BYTES = 8L * 1024 * 1024 * 1024
+        const val TVBOX_PREWARM_HEAD_BYTES = 1_536L * 1024
     }
 }
 

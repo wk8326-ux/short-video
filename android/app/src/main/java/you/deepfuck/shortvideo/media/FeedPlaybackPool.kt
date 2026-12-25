@@ -31,12 +31,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -67,7 +71,11 @@ data class FeedPlayerSnapshot(
  * - Always enables LoudnessNormalizerAudioProcessor to unify inconsistent TVBox short-video loudness.
  * - Completely isolated from the long-form PlaybackEngine so Emby / AList / movie playback stays untouched.
  */
-class FeedPlaybackPool(context: Context) {
+class FeedPlaybackPool(
+    context: Context,
+    private val preferredRouteNameProvider: ((sourceId: String) -> String?)? = null,
+    private val onRouteSucceeded: ((sourceId: String, routeName: String) -> Unit)? = null,
+) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = MediaCacheStore.get(appContext)
@@ -109,7 +117,11 @@ class FeedPlaybackPool(context: Context) {
         val normalizer = LoudnessNormalizerAudioProcessor(initialEnabled = true)
         val player: ExoPlayer = createFeedPlayer(normalizer)
         var itemId: String? = null
+        var sourceId: String = ""
         var playUrl: String = ""
+        var routeName: String = ""
+        var orderedRoutes: List<Pair<String, String>> = emptyList()
+        var routeCursor: Int = 0
         var firstFrameRendered: Boolean = false
         var isReady: Boolean = false
         var error: String? = null
@@ -121,6 +133,9 @@ class FeedPlaybackPool(context: Context) {
                         if (playbackState == Player.STATE_READY) {
                             isReady = true
                             error = null
+                            if (activeSlotIndex == index && sourceId.isNotBlank() && routeName.isNotBlank() && orderedRoutes.size > 1) {
+                                onRouteSucceeded?.invoke(sourceId, routeName)
+                            }
                         } else if (playbackState == Player.STATE_IDLE) {
                             isReady = false
                         }
@@ -129,6 +144,9 @@ class FeedPlaybackPool(context: Context) {
 
                     override fun onRenderedFirstFrame() {
                         firstFrameRendered = true
+                        if (activeSlotIndex == index && sourceId.isNotBlank() && routeName.isNotBlank() && orderedRoutes.size > 1) {
+                            onRouteSucceeded?.invoke(sourceId, routeName)
+                        }
                         if (activeSlotIndex == index) publish()
                     }
 
@@ -141,6 +159,7 @@ class FeedPlaybackPool(context: Context) {
                     }
 
                     override fun onPlayerError(playbackException: PlaybackException) {
+                        if (tryNextRouteOnFailure()) return
                         error = playbackException.errorCodeName
                         if (activeSlotIndex == index) publish()
                     }
@@ -148,9 +167,40 @@ class FeedPlaybackPool(context: Context) {
             )
         }
 
-        fun bindAndPrepare(item: TvBoxFeedItem, playWhenReady: Boolean, volume: Float, speed: Float) {
+        private fun tryNextRouteOnFailure(): Boolean {
+            val nextIdx = routeCursor + 1
+            if (nextIdx >= orderedRoutes.size) return false
+            val (nextName, nextUrl) = orderedRoutes[nextIdx]
+            if (nextUrl.isBlank()) return false
+            routeCursor = nextIdx
+            routeName = nextName
+            playUrl = nextUrl
+            firstFrameRendered = false
+            isReady = false
+            error = null
+            player.setMediaItem(buildMediaItem(itemId.orEmpty(), nextUrl))
+            player.playWhenReady = (activeSlotIndex == index)
+            player.prepare()
+            if (activeSlotIndex == index) player.play() else player.pause()
+            if (activeSlotIndex == index) publish()
+            return true
+        }
+
+        fun bindAndPrepare(
+            item: TvBoxFeedItem,
+            feedSourceId: String,
+            playWhenReady: Boolean,
+            volume: Float,
+            speed: Float,
+        ) {
+            val routes = resolveOrderedFeedRoutes(item, feedSourceId)
+            val chosen = routes.firstOrNull()
             itemId = item.id
-            playUrl = item.playUrl
+            sourceId = feedSourceId
+            orderedRoutes = routes
+            routeCursor = 0
+            routeName = chosen?.first.orEmpty()
+            playUrl = chosen?.second ?: item.playUrl
             firstFrameRendered = false
             isReady = false
             error = null
@@ -158,13 +208,13 @@ class FeedPlaybackPool(context: Context) {
             player.volume = volume
             player.setPlaybackSpeed(speed)
             player.repeatMode = Player.REPEAT_MODE_ONE
-            if (item.playUrl.isBlank()) {
+            if (playUrl.isBlank()) {
                 player.stop()
                 player.clearMediaItems()
                 error = "当前视频缺少可播直链"
                 return
             }
-            player.setMediaItem(buildMediaItem(item))
+            player.setMediaItem(buildMediaItem(item.id, playUrl))
             player.playWhenReady = playWhenReady
             player.prepare()
             if (playWhenReady) player.play() else player.pause()
@@ -172,7 +222,11 @@ class FeedPlaybackPool(context: Context) {
 
         fun clear() {
             itemId = null
+            sourceId = ""
             playUrl = ""
+            routeName = ""
+            orderedRoutes = emptyList()
+            routeCursor = 0
             firstFrameRendered = false
             isReady = false
             error = null
@@ -180,6 +234,22 @@ class FeedPlaybackPool(context: Context) {
             player.pause()
             player.clearMediaItems()
         }
+    }
+
+    private fun resolveOrderedFeedRoutes(item: TvBoxFeedItem, sourceId: String): List<Pair<String, String>> {
+        val base = if (item.playRoutes.isNotEmpty()) {
+            item.playRoutes.filter { it.second.isNotBlank() }
+        } else if (item.playUrl.isNotBlank()) {
+            listOf("主线路" to item.playUrl)
+        } else {
+            emptyList()
+        }
+        if (base.size <= 1 || sourceId.isBlank()) return base
+        val preferred = preferredRouteNameProvider?.invoke(sourceId)?.trim().orEmpty()
+        if (preferred.isEmpty()) return base
+        val matchIdx = base.indexOfFirst { it.first.equals(preferred, ignoreCase = true) }
+        if (matchIdx <= 0) return base
+        return listOf(base[matchIdx]) + base.filterIndexed { i, _ -> i != matchIdx }
     }
 
     private val slots: Array<Slot> = arrayOf(Slot(0), Slot(1))
@@ -232,23 +302,24 @@ class FeedPlaybackPool(context: Context) {
             }
     }
 
-    fun playAt(items: List<TvBoxFeedItem>, index: Int, forceReload: Boolean = false) {
+    fun playAt(items: List<TvBoxFeedItem>, index: Int, forceReload: Boolean = false, sourceId: String = "") {
         val target = items.getOrNull(index) ?: return
         val currentSlot = slots[activeSlotIndex]
         val otherIndex = 1 - activeSlotIndex
         val standbySlot = slots[otherIndex]
+        val expectedUrl = resolveOrderedFeedRoutes(target, sourceId).firstOrNull()?.second ?: target.playUrl
 
-        if (!forceReload && currentSlot.itemId == target.id && currentSlot.playUrl == target.playUrl && currentSlot.error == null) {
+        if (!forceReload && currentSlot.itemId == target.id && currentSlot.playUrl == expectedUrl && currentSlot.error == null) {
             currentSlot.player.volume = 1f
             currentSlot.player.setPlaybackSpeed(currentSpeed)
             currentSlot.player.playWhenReady = true
             currentSlot.player.play()
             publish()
-            prewarmNext(items, index)
+            prewarmNext(items, index, sourceId)
             return
         }
 
-        if (!forceReload && standbySlot.itemId == target.id && standbySlot.playUrl == target.playUrl && standbySlot.error == null) {
+        if (!forceReload && standbySlot.itemId == target.id && standbySlot.playUrl == expectedUrl && standbySlot.error == null) {
             // Instant zero-stall promotion from pre-decoded standby slot
             currentSlot.player.playWhenReady = false
             currentSlot.player.pause()
@@ -260,7 +331,7 @@ class FeedPlaybackPool(context: Context) {
             standbySlot.player.playWhenReady = true
             standbySlot.player.play()
             publish()
-            prewarmNext(items, index)
+            prewarmNext(items, index, sourceId)
             return
         }
 
@@ -271,12 +342,13 @@ class FeedPlaybackPool(context: Context) {
 
         currentSlot.bindAndPrepare(
             item = target,
+            feedSourceId = sourceId,
             playWhenReady = true,
             volume = 1f,
             speed = currentSpeed,
         )
         publish()
-        prewarmNext(items, index)
+        prewarmNext(items, index, sourceId)
     }
 
     fun playerForItem(itemId: String): ExoPlayer? {
@@ -295,31 +367,49 @@ class FeedPlaybackPool(context: Context) {
         return false
     }
 
-    private fun prewarmNext(items: List<TvBoxFeedItem>, activeIndex: Int) {
+    private fun prewarmNext(items: List<TvBoxFeedItem>, activeIndex: Int, sourceId: String) {
         val nextItem = items.getOrNull(activeIndex + 1)
         val standbySlot = slots[1 - activeSlotIndex]
-        if (nextItem != null && nextItem.playUrl.isNotBlank()) {
-            if (standbySlot.itemId != nextItem.id || standbySlot.playUrl != nextItem.playUrl || standbySlot.error != null) {
-                standbySlot.bindAndPrepare(
-                    item = nextItem,
-                    playWhenReady = false,
-                    volume = 0f,
-                    speed = currentSpeed,
-                )
+        if (nextItem != null) {
+            val nextUrl = resolveOrderedFeedRoutes(nextItem, sourceId).firstOrNull()?.second ?: nextItem.playUrl
+            if (nextUrl.isNotBlank()) {
+                if (standbySlot.itemId != nextItem.id || standbySlot.playUrl != nextUrl || standbySlot.error != null) {
+                    standbySlot.bindAndPrepare(
+                        item = nextItem,
+                        feedSourceId = sourceId,
+                        playWhenReady = false,
+                        volume = 0f,
+                        speed = currentSpeed,
+                    )
+                }
+            } else {
+                standbySlot.clear()
             }
         } else {
             standbySlot.clear()
         }
 
-        val cacheTargets = listOfNotNull(items.getOrNull(activeIndex + 1), items.getOrNull(activeIndex + 2))
-            .filter { it.playUrl.isNotBlank() }
+        // Aggressive concurrent precache for next 3 items (+1, +2, +3) bounded by Semaphore(2)
+        val cacheUrls = listOfNotNull(
+            items.getOrNull(activeIndex + 1),
+            items.getOrNull(activeIndex + 2),
+            items.getOrNull(activeIndex + 3),
+        ).mapNotNull { item ->
+            (resolveOrderedFeedRoutes(item, sourceId).firstOrNull()?.second ?: item.playUrl)
+                .takeIf { it.isNotBlank() }
+        }.distinct()
         cancelCachePrewarm()
-        if (cacheTargets.isEmpty()) return
+        if (cacheUrls.isEmpty()) return
         prewarmJob = scope.launch {
-            cacheTargets.forEach { item ->
-                ensureActive()
-                runCatching { prewarmMediaHead(item.playUrl, MAX_FEED_PRECACHE_BYTES) }
-            }
+            val gate = Semaphore(2)
+            cacheUrls.map { url ->
+                async {
+                    gate.withPermit {
+                        ensureActive()
+                        runCatching { prewarmMediaHead(url, MAX_FEED_PRECACHE_BYTES) }
+                    }
+                }
+            }.awaitAll()
         }
     }
 
@@ -327,11 +417,36 @@ class FeedPlaybackPool(context: Context) {
      * Lightweight browser-mode prewarm (no decoder slot consumed):
      * resolves 302 redirect and caches the first ~1.5MB / first HLS segment to SimpleCache.
      */
-    fun prewarmSingleForBrowser(item: TvBoxFeedItem) {
-        if (item.playUrl.isBlank()) return
+    fun prewarmSingleForBrowser(item: TvBoxFeedItem, sourceId: String = "") {
+        val url = resolveOrderedFeedRoutes(item, sourceId).firstOrNull()?.second ?: item.playUrl
+        if (url.isBlank()) return
         browserPrewarmJob?.cancel()
         browserPrewarmJob = scope.launch {
-            runCatching { prewarmMediaHead(item.playUrl, BROWSER_PRECACHE_BYTES) }
+            runCatching { prewarmMediaHead(url, BROWSER_PRECACHE_BYTES) }
+        }
+    }
+
+    /**
+     * Aggressive browser-mode prewarm for waterfall feed:
+     * concurrently pre-caches the first 3 visible cards (~1MB each) so tapping any first-screen card starts instantly.
+     */
+    fun prewarmBatchForBrowser(items: List<TvBoxFeedItem>, sourceId: String = "") {
+        val urls = items.take(3).mapNotNull { item ->
+            (resolveOrderedFeedRoutes(item, sourceId).firstOrNull()?.second ?: item.playUrl)
+                .takeIf { it.isNotBlank() }
+        }.distinct()
+        if (urls.isEmpty()) return
+        browserPrewarmJob?.cancel()
+        browserPrewarmJob = scope.launch {
+            val gate = Semaphore(2)
+            urls.map { url ->
+                async {
+                    gate.withPermit {
+                        ensureActive()
+                        runCatching { prewarmMediaHead(url, BROWSER_BATCH_PRECACHE_BYTES) }
+                    }
+                }
+            }.awaitAll()
         }
     }
 
@@ -494,11 +609,11 @@ class FeedPlaybackPool(context: Context) {
         return if (resolved == original) dataSpec else dataSpec.withUri(Uri.parse(resolved))
     }
 
-    private fun buildMediaItem(item: TvBoxFeedItem): MediaItem {
-        val isHls = item.playUrl.contains(".m3u8", ignoreCase = true)
+    private fun buildMediaItem(itemId: String, playUrl: String): MediaItem {
+        val isHls = playUrl.contains(".m3u8", ignoreCase = true)
         return MediaItem.Builder()
-            .setMediaId(item.id)
-            .setUri(item.playUrl)
+            .setMediaId(itemId)
+            .setUri(playUrl)
             .apply {
                 if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8)
             }
@@ -529,5 +644,6 @@ class FeedPlaybackPool(context: Context) {
         val FEED_SPEEDS: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
         private const val MAX_FEED_PRECACHE_BYTES = 2L * 1024 * 1024
         private const val BROWSER_PRECACHE_BYTES = 1_536L * 1024
+        private const val BROWSER_BATCH_PRECACHE_BYTES = 1_024L * 1024
     }
 }

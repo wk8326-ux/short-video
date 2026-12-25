@@ -165,6 +165,37 @@ class LocalDualTrackStore(
     private val healthFile = File(root, "source_health.json")
     private val favoritesFile = File(root, "favorites.json")
     private val historyFile = File(root, "history.json")
+    private val routePrefsFile = File(root, "preferred_routes.json")
+
+    // ===== Permanent Route Preferences (independent of evictable caches) =====
+
+    fun preferredRouteName(prefKey: String): String? = synchronized(lock) {
+        val cleanKey = prefKey.trim()
+        if (cleanKey.isEmpty()) return@synchronized null
+        readObject(routePrefsFile)?.optString(cleanKey)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun savePreferredRouteName(prefKey: String, routeName: String) = synchronized(lock) {
+        val cleanKey = prefKey.trim()
+        val cleanName = routeName.trim()
+        if (cleanKey.isEmpty() || cleanName.isEmpty()) return@synchronized
+        val current = readObject(routePrefsFile) ?: JSONObject()
+        if (current.optString(cleanKey).trim() == cleanName) return@synchronized
+        current.put(cleanKey, cleanName)
+        writeObject(routePrefsFile, current)
+    }
+
+    fun allPreferredRoutes(): Map<String, String> = synchronized(lock) {
+        val obj = readObject(routePrefsFile) ?: return@synchronized emptyMap()
+        buildMap {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k).trim()
+                if (k.isNotBlank() && v.isNotEmpty()) put(k, v)
+            }
+        }
+    }
 
     fun embyDeviceId(): String = synchronized(lock) {
         val existing = readObject(deviceMetaFile)?.optString("embyDeviceId")?.takeIf { it.isNotBlank() }

@@ -53,6 +53,7 @@ class TvBoxRepository(
     private val pendingCalls = ConcurrentHashMap.newKeySet<Call>()
     private val requestGeneration = AtomicLong(0L)
     private val inFlightRequests = ConcurrentHashMap<String, CompletableFuture<Payload>>()
+    private val feedPrefetchCache = ConcurrentHashMap<String, Pair<Long, TvBoxFeedPage>>()
     private val revalidatingKeys = ConcurrentHashMap.newKeySet<String>()
     private val revalidateThreadId = AtomicInteger(1)
     private val revalidateExecutor: ExecutorService = Executors.newFixedThreadPool(
@@ -394,6 +395,7 @@ class TvBoxRepository(
     /** In-flight requests cannot repopulate caches belonging to an earlier generation. */
     fun clearCache() {
         revalidatingKeys.clear()
+        feedPrefetchCache.clear()
         spiders.clearCache()
         store.clearCache()
         movieSources.clear()
@@ -463,6 +465,7 @@ class TvBoxRepository(
      * Direct short-video feed loader for sites marked with `layout == "feed"`.
      * Sends `GET {api}?pg={page}&t={categoryId}&wd={query}&shuffle={shuffle}` directly without
      * hitting `ids=` detail or `play=` resolution endpoints.
+     * Supports SWR caching for deterministic category/page views and short-lived prefetch hits for shuffle paging.
      */
     fun feedPage(
         sourceId: String,
@@ -470,18 +473,50 @@ class TvBoxRepository(
         categoryId: String = "",
         query: String = "",
         shuffle: String = "",
+        forceRefresh: Boolean = false,
+        allowStaleWhileRevalidate: Boolean = false,
     ): TvBoxFeedPage {
         val safePage = page.coerceAtLeast(1)
         val site = site(sourceId)
-        val requestEpoch = requestGeneration.get()
+        val cleanCat = categoryId.trim()
+        val cleanQuery = query.trim()
+        val cleanShuffle = shuffle.trim()
         val url = site.api.toHttpUrl().newBuilder().apply {
             listOf("ac", "pg", "t", "wd", "ids", "shuffle").forEach(::removeAllQueryParameters)
             addQueryParameter("pg", safePage.toString())
-            categoryId.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("t", it) }
-            query.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("wd", it) }
-            shuffle.trim().takeIf { it.isNotEmpty() }?.let { addQueryParameter("shuffle", it) }
+            cleanCat.takeIf { it.isNotEmpty() }?.let { addQueryParameter("t", it) }
+            cleanQuery.takeIf { it.isNotEmpty() }?.let { addQueryParameter("wd", it) }
+            cleanShuffle.takeIf { it.isNotEmpty() }?.let { addQueryParameter("shuffle", it) }
         }.build().toString()
 
+        val prefetchKey = "${site.id}|$url"
+        if (!forceRefresh && TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
+            val prefetched = feedPrefetchCache.remove(prefetchKey)
+            if (prefetched != null && (nowMs() - prefetched.first) in 0L..FEED_PREFETCH_TTL_MS) {
+                return prefetched.second.copy(fromCache = true)
+            }
+        }
+
+        val canUseDiskCache = TvBoxCachePolicy.ENHANCED_CACHE_ENABLED &&
+            cleanQuery.isEmpty() &&
+            cleanShuffle.isEmpty()
+        if (canUseDiskCache) {
+            val requestEpoch = requestGeneration.get()
+            val generation = store.generation()
+            val cached = store.cached(site.id, url)
+            val cachedValue = cached?.optJSONObject("payload")
+            val age = nowMs() - (cached?.optLong("savedAt") ?: 0L)
+            if (!forceRefresh && cachedValue != null && age in 0..CACHE_FRESH_MS) {
+                return parseFeedPageRoot(site, safePage, cachedValue, fromCache = true)
+            }
+            if (allowStaleWhileRevalidate && !forceRefresh && cachedValue != null && age in (CACHE_FRESH_MS + 1)..CACHE_STALE_MS) {
+                scheduleFeedRevalidate(site, url, requestEpoch, generation, cached?.optLong("ticket") ?: 0L)
+                return parseFeedPageRoot(site, safePage, cachedValue, fromCache = true)
+            }
+        }
+
+        val requestEpoch = requestGeneration.get()
+        val generation = store.generation()
         val raw = download(url, MAX_RESPONSE_CHARS, requestEpoch)
         ensureRequestCurrent(requestEpoch)
         val root = try {
@@ -489,6 +524,110 @@ class TvBoxRepository(
         } catch (error: Exception) {
             throw TvBoxProtocolException("短视频流响应不是有效 JSON", error)
         }
+        val parsed = parseFeedPageRoot(site, safePage, root, fromCache = false)
+        // Only persist deterministic non-shuffle pages into disk SWR cache so random feeds stay fresh.
+        if (canUseDiskCache && parsed.shuffle.isEmpty() && parsed.items.isNotEmpty()) {
+            val ticket = store.beginResponse(site.id, url, generation, 0L)
+            if (ticket != null) {
+                store.cache(site.id, url, root, nowMs(), generation, ticket)
+            }
+        }
+        return parsed
+    }
+
+    fun prefetchNextFeedPage(
+        sourceId: String,
+        nextPage: Int,
+        categoryId: String = "",
+        query: String = "",
+        shuffle: String = "",
+    ) {
+        if (!TvBoxCachePolicy.ENHANCED_CACHE_ENABLED || nextPage < 2) return
+        if (revalidateExecutor.isShutdown) return
+        val site = runCatching { site(sourceId) }.getOrNull() ?: return
+        val cleanCat = categoryId.trim()
+        val cleanQuery = query.trim()
+        val cleanShuffle = shuffle.trim()
+        val url = site.api.toHttpUrl().newBuilder().apply {
+            listOf("ac", "pg", "t", "wd", "ids", "shuffle").forEach(::removeAllQueryParameters)
+            addQueryParameter("pg", nextPage.toString())
+            cleanCat.takeIf { it.isNotEmpty() }?.let { addQueryParameter("t", it) }
+            cleanQuery.takeIf { it.isNotEmpty() }?.let { addQueryParameter("wd", it) }
+            cleanShuffle.takeIf { it.isNotEmpty() }?.let { addQueryParameter("shuffle", it) }
+        }.build().toString()
+        val prefetchKey = "${site.id}|$url"
+        val existing = feedPrefetchCache[prefetchKey]
+        if (existing != null && (nowMs() - existing.first) in 0L..FEED_PREFETCH_TTL_MS) return
+        if (!revalidatingKeys.add("feed-pre:$prefetchKey")) return
+        val epoch = requestGeneration.get()
+        runCatching {
+            revalidateExecutor.execute {
+                try {
+                    if (epoch != requestGeneration.get()) return@execute
+                    val page = feedPage(
+                        sourceId = sourceId,
+                        page = nextPage,
+                        categoryId = cleanCat,
+                        query = cleanQuery,
+                        shuffle = cleanShuffle,
+                        forceRefresh = false,
+                        allowStaleWhileRevalidate = false,
+                    )
+                    if (epoch != requestGeneration.get() || page.items.isEmpty()) return@execute
+                    if (feedPrefetchCache.size >= 32) {
+                        val oldest = feedPrefetchCache.entries.minByOrNull { it.value.first }?.key
+                        if (oldest != null) feedPrefetchCache.remove(oldest)
+                    }
+                    feedPrefetchCache[prefetchKey] = nowMs() to page
+                } catch (_: Throwable) {
+                } finally {
+                    revalidatingKeys.remove("feed-pre:$prefetchKey")
+                }
+            }
+        }.onFailure {
+            revalidatingKeys.remove("feed-pre:$prefetchKey")
+        }
+    }
+
+    private fun scheduleFeedRevalidate(
+        site: TvBoxSite,
+        url: String,
+        requestEpoch: Long,
+        generation: Long,
+        cachedTicket: Long,
+    ) {
+        if (revalidateExecutor.isShutdown) return
+        val key = "feed-swr:${site.id}|$url"
+        if (!revalidatingKeys.add(key)) return
+        runCatching {
+            revalidateExecutor.execute {
+                try {
+                    if (requestEpoch != requestGeneration.get() || generation != store.generation()) return@execute
+                    val ticket = store.beginResponse(site.id, url, generation, cachedTicket) ?: return@execute
+                    val raw = download(url, MAX_RESPONSE_CHARS, requestEpoch)
+                    val root = JSONObject(raw.trim().removePrefix("\uFEFF"))
+                    val parsed = parseFeedPageRoot(site, 1, root, fromCache = false)
+                    if (parsed.shuffle.isEmpty() && parsed.items.isNotEmpty() &&
+                        requestEpoch == requestGeneration.get() && generation == store.generation()
+                    ) {
+                        store.cache(site.id, url, root, nowMs(), generation, ticket)
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    revalidatingKeys.remove(key)
+                }
+            }
+        }.onFailure {
+            revalidatingKeys.remove(key)
+        }
+    }
+
+    private fun parseFeedPageRoot(
+        site: TvBoxSite,
+        safePage: Int,
+        root: JSONObject,
+        fromCache: Boolean,
+    ): TvBoxFeedPage {
         val categories = if (root.optJSONArray("class") != null) parseCategories(root) else emptyList()
         val resolvedPage = count(root, "page").takeIf { it > 0 } ?: safePage
         val resolvedPageCount = count(root, "pagecount").takeIf { it > 0 } ?: resolvedPage
@@ -498,7 +637,8 @@ class TvBoxRepository(
         for (i in 0 until listArray.length()) {
             val item = listArray.optJSONObject(i) ?: continue
             val vodId = item.text("vod_id")
-            val playUrl = extractFirstFeedPlayUrl(item)
+            val routes = extractFeedPlayRoutes(item)
+            val playUrl = routes.firstOrNull()?.second.orEmpty()
             if (vodId.isEmpty() && playUrl.isEmpty()) continue
             items += TvBoxFeedItem(
                 id = vodId.ifEmpty { "feed_${resolvedPage}_$i" },
@@ -507,6 +647,7 @@ class TvBoxRepository(
                 remarks = item.text("vod_remarks"),
                 content = item.text("vod_content"),
                 playUrl = playUrl,
+                playRoutes = routes,
             )
         }
         return TvBoxFeedPage(
@@ -516,6 +657,7 @@ class TvBoxRepository(
             shuffle = resolvedShuffle,
             categories = categories,
             items = items,
+            fromCache = fromCache,
         )
     }
 
@@ -600,19 +742,44 @@ class TvBoxRepository(
         return base?.resolve(trimmed)?.toString() ?: trimmed
     }
 
-    private fun extractFirstFeedPlayUrl(item: JSONObject): String {
+    private fun extractFirstFeedPlayUrl(item: JSONObject): String =
+        extractFeedPlayRoutes(item).firstOrNull()?.second.orEmpty()
+
+    private fun extractFeedPlayRoutes(item: JSONObject): List<Pair<String, String>> {
+        val routes = mutableListOf<Pair<String, String>>()
+        val seenUrls = hashSetOf<String>()
         val direct = item.text("play_url")
-        if (direct.isNotEmpty()) return direct
-        val raw = item.text("vod_play_url")
-        if (raw.isEmpty()) return ""
-        val firstGroup = raw.substringBefore("$$$")
-        val firstEpisode = firstGroup.substringBefore('#').trim()
-        if (firstEpisode.isEmpty()) return ""
-        if (firstEpisode.startsWith("http://", ignoreCase = true) || firstEpisode.startsWith("https://", ignoreCase = true)) {
-            return firstEpisode
+        val rawFrom = item.text("vod_play_from")
+        val rawUrl = item.text("vod_play_url")
+
+        val fromNames = if (rawFrom.isNotEmpty()) rawFrom.split("\u0024\u0024\u0024") else emptyList()
+        if (direct.isNotEmpty()) {
+            val firstName = fromNames.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "直连"
+            if (seenUrls.add(direct)) {
+                routes += firstName to direct
+            }
         }
-        val sep = firstEpisode.indexOf('$')
-        return if (sep >= 0) firstEpisode.substring(sep + 1).trim() else firstEpisode
+        if (rawUrl.isNotEmpty()) {
+            val groups = rawUrl.split("\u0024\u0024\u0024")
+            groups.forEachIndexed { idx, group ->
+                val firstEpisode = group.substringBefore('#').trim()
+                if (firstEpisode.isEmpty()) return@forEachIndexed
+                val url = if (firstEpisode.startsWith("http://", ignoreCase = true) ||
+                    firstEpisode.startsWith("https://", ignoreCase = true)
+                ) {
+                    firstEpisode
+                } else {
+                    val sep = firstEpisode.indexOf('$')
+                    if (sep >= 0) firstEpisode.substring(sep + 1).trim() else firstEpisode
+                }
+                if (url.isNotEmpty() && seenUrls.add(url)) {
+                    val routeName = fromNames.getOrNull(idx)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: if (idx == 0) "主线路" else "线路${idx + 1}"
+                    routes += routeName to url
+                }
+            }
+        }
+        return routes
     }
 
     fun categoryPage(
@@ -1069,7 +1236,7 @@ class TvBoxRepository(
             )
             return Payload(cachedValue, true, generation, url, cached?.optLong("ticket") ?: 0L)
         }
-        if (!TvBoxCachePolicy.ENHANCED_CACHE_ENABLED || isDetailLookup) {
+        if (!TvBoxCachePolicy.ENHANCED_CACHE_ENABLED) {
             return executeNetworkRequest(site, params, url, requestEpoch, generation, cached, cachedValue, age, isDetailLookup, validate)
         }
         val flightKey = "${site.id}|$url|$forceRefresh"
@@ -1384,6 +1551,7 @@ class TvBoxRepository(
         private const val CACHE_FRESH_MS = 5 * 60_000L
         private const val CATEGORIES_TTL_MS = 15 * 60_000L
         private const val CACHE_STALE_MS = 7 * 24 * 60 * 60_000L
+        private const val FEED_PREFETCH_TTL_MS = 3 * 60_000L
         private const val MAX_RESPONSE_CHARS = 16 * 1024 * 1024
         private const val MAX_CATALOG_ITEMS = 2_000
     }

@@ -331,4 +331,112 @@ class TvBoxFeedAndCategoriesCacheTest {
         val search = engine.search("短视频")
         assertTrue(search.items.none { it.title == "绝不该混入的短视频" })
     }
+
+    @Test
+    fun feedPageParsesMultiRoutesAndCachesNonShufflePagesAndPrefetch() {
+        val feedApiUrl = server.url("/multi-feed/").toString()
+        val site = repository.importConfig(
+            """{"sites":[{"key":"mf_t4","name":"MultiFeed","type":4,"api":"$feedApiUrl","layout":"feed"}]}""",
+        ).sites.first { it.key == "mf_t4" }
+
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "page": 1,
+                  "pagecount": 3,
+                  "list": [
+                    {
+                      "vod_id": "m1",
+                      "vod_name": "双线短视频",
+                      "vod_pic": "https://img.test/m1.jpg",
+                      "vod_play_from": "直连${'$'}${'$'}${'$'}中转",
+                      "vod_play_url": "正片${'$'}https://cdn.test/direct.m3u8${'$'}${'$'}${'$'}正片${'$'}https://proxy.test/proxy.m3u8"
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "page": 2,
+                  "pagecount": 3,
+                  "list": [
+                    {
+                      "vod_id": "m2",
+                      "vod_name": "第2页短视频",
+                      "vod_pic": "https://img.test/m2.jpg",
+                      "play_url": "https://cdn.test/p2.m3u8"
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val p1 = repository.feedPage(site.id, page = 1, categoryId = "hot", allowStaleWhileRevalidate = true)
+        assertEquals(false, p1.fromCache)
+        assertEquals(2, p1.items.single().playRoutes.size)
+        assertEquals("直连", p1.items.single().playRoutes[0].first)
+        assertEquals("中转", p1.items.single().playRoutes[1].first)
+
+        // Second call within fresh TTL hits cache with zero extra HTTP requests
+        val p1Cached = repository.feedPage(site.id, page = 1, categoryId = "hot", allowStaleWhileRevalidate = true)
+        assertEquals(true, p1Cached.fromCache)
+        assertEquals(1, server.requestCount)
+
+        // Prefetch page 2 in background then verify immediate cache hit
+        repository.prefetchNextFeedPage(site.id, nextPage = 2, categoryId = "hot")
+        val deadline = System.currentTimeMillis() + 3000L
+        while (server.requestCount < 2 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25)
+        }
+        Thread.sleep(60)
+        val p2 = repository.feedPage(site.id, page = 2, categoryId = "hot", allowStaleWhileRevalidate = true)
+        assertEquals(true, p2.fromCache)
+        assertEquals("m2", p2.items.single().id)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun permanentRoutePreferencePersistsAcrossReadsAndRespectsCircuitAndEmbyBoundary() {
+        val store = LocalDualTrackStore(context)
+        assertEquals(null, store.preferredRouteName("tvbox:src_lc"))
+        store.savePreferredRouteName("tvbox:src_lc", "中转")
+        assertEquals("中转", store.preferredRouteName("tvbox:src_lc"))
+        store.savePreferredRouteName("tvbox:src_lc", "直连")
+        assertEquals("直连", store.preferredRouteName("tvbox:src_lc"))
+
+        val direct = V1MediaRoute(
+            routeId = "r1", sourceId = "src_lc", provider = "tvbox",
+            name = "直连", shortName = "直连", protocol = "TVBox", quality = "自动",
+            latencyMs = 0, circuit = "CLOSED", health = "good", isDefault = true,
+            episodes = emptyList(),
+        )
+        val proxy = V1MediaRoute(
+            routeId = "r2", sourceId = "src_lc", provider = "tvbox",
+            name = "中转", shortName = "中转", protocol = "TVBox", quality = "自动",
+            latencyMs = 0, circuit = "CLOSED", health = "good", isDefault = false,
+            episodes = emptyList(),
+        )
+        val emby = V1MediaRoute(
+            routeId = "r_emby", sourceId = "emby_1", provider = "emby",
+            name = "中转", shortName = "中转", protocol = "Emby", quality = "4K",
+            latencyMs = 0, circuit = "CLOSED", health = "excellent", isDefault = false,
+            episodes = emptyList(),
+        )
+
+        // New movie with no per-item history picks permanently remembered "中转"
+        assertEquals("r2", you.deepfuck.shortvideo.resolvePreferredRouteId(listOf(direct, proxy), null, "中转"))
+        // Emby route is never overridden by TVBox permanent preference
+        assertEquals("r1", you.deepfuck.shortvideo.resolvePreferredRouteId(listOf(direct, emby), null, "中转"))
+        // If remembered route is open-circuit, falls back to healthy direct route
+        assertEquals(
+            "r1",
+            you.deepfuck.shortvideo.resolvePreferredRouteId(listOf(direct, proxy.copy(circuit = "OPEN")), null, "中转"),
+        )
+    }
 }

@@ -121,6 +121,7 @@ data class TvBoxFeedItem(
     val remarks: String,
     val content: String,
     val playUrl: String,
+    val playRoutes: List<Pair<String, String>> = emptyList(),
 )
 
 data class TvBoxFeedPage(
@@ -130,6 +131,7 @@ data class TvBoxFeedPage(
     val shuffle: String,
     val categories: List<TvBoxCategory>,
     val items: List<TvBoxFeedItem>,
+    val fromCache: Boolean = false,
 )
 
 data class TvBoxLiveRoom(
