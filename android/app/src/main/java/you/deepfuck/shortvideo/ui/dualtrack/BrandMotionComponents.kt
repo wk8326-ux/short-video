@@ -643,22 +643,25 @@ internal fun BrandEDotLogo(
 /**
  * Top-center `F░░K` random quick-play badge.
  * - Idle: subtle low-frequency shimmer across 1–2 mosaic blocks.
- * - Loading (on tap): rapid slot-machine shuffle across all 8 blocks while resolving the random video.
+ * - Loading / List-switching (`loading || listLoading`): rapid slot-machine shuffle across all 8 blocks
+ *   until the list finishes loading or the random video resolves.
  */
 @Composable
 internal fun BrandFuckQuickPlayBadge(
     loading: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    listLoading: Boolean = false,
 ) {
     val colors = LocalDualTrackColors.current
     val basePalette = DeepBrandSpec.MOSAIC_COLORS
+    val isShuffling = loading || listLoading
     var shimmerIndices by remember { mutableStateOf(emptySet<Int>()) }
     var shimmerShift by remember { mutableIntStateOf(0) }
     var scrambleTick by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(loading) {
-        if (loading) {
+    LaunchedEffect(isShuffling) {
+        if (isShuffling) {
             shimmerIndices = emptySet()
             while (isActive) {
                 scrambleTick++
@@ -685,7 +688,7 @@ internal fun BrandFuckQuickPlayBadge(
             .height(44.dp)
             .clip(RoundedCornerShape(10.dp))
             .semantics {
-                contentDescription = "随机播放当前栏目影片"
+                contentDescription = if (listLoading) "正在加载列表" else "随机播放当前栏目影片"
                 role = Role.Button
             }
             .bounceClickable(
@@ -736,7 +739,7 @@ internal fun BrandFuckQuickPlayBadge(
                     for (col in 0 until 4) {
                         val idx = row * 4 + col
                         val blockColor = when {
-                            loading -> basePalette[(idx + scrambleTick * 3 + row * 2) % basePalette.size]
+                            isShuffling -> basePalette[(idx + scrambleTick * 3 + row * 2) % basePalette.size]
                             idx in shimmerIndices -> basePalette[(idx + shimmerShift) % basePalette.size]
                             else -> basePalette[idx]
                         }

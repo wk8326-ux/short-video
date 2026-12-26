@@ -175,6 +175,7 @@ internal fun DualTrackLiveBrowserScreen(
 
             BrandFuckQuickPlayBadge(
                 loading = false,
+                listLoading = live.loading,
                 onClick = onPlayRandom,
                 modifier = Modifier.align(Alignment.Center),
             )

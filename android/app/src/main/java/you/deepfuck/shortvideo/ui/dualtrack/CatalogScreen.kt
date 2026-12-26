@@ -204,6 +204,7 @@ internal fun CatalogScreen(
 
             BrandFuckQuickPlayBadge(
                 loading = randomPlayLoading,
+                listLoading = loading,
                 onClick = onPlayRandom,
                 modifier = Modifier.align(Alignment.Center),
             )

@@ -189,6 +189,7 @@ internal fun DualTrackFeedBrowserScreen(
 
             BrandFuckQuickPlayBadge(
                 loading = false,
+                listLoading = feed.loading,
                 onClick = onPlayRandom,
                 modifier = Modifier.align(Alignment.Center),
             )
