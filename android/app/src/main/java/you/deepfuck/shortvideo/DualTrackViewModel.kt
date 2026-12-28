@@ -519,12 +519,17 @@ class DualTrackViewModel internal constructor(
         mutableState.update {
             it.copy(
                 selectedCatalogSourceId = normalized,
+                categoryItems = listOf(V1CatalogCategory("", "全部")),
+                categories = listOf("全部"),
                 selectedCategory = "全部",
                 selectedCategoryId = "",
+                heroItems = emptyList(),
+                catalogItems = emptyList(),
                 catalogFolderPath = null,
                 catalogFolders = emptyList(),
                 catalogPage = 1,
                 catalogHasMore = false,
+                catalogError = null,
             )
         }
         if (willBeFeed && normalized != null) {
@@ -2100,6 +2105,7 @@ class DualTrackViewModel internal constructor(
                 val updated = withContext(Dispatchers.IO) {
                     engine.setSourceEnabled(source.id, enabled)
                 }
+                preferences.clearHomeSnapshots()
                 mutableState.update { state ->
                     val resetSelected = !updated.enabled && state.selectedCatalogSourceId == source.id
                     if (resetSelected) preferences.dualTrackSelectedSourceId = null
@@ -2107,10 +2113,16 @@ class DualTrackViewModel internal constructor(
                         sources = state.sources.map { item -> if (item.id == updated.id) updated else item },
                         busySourceIds = state.busySourceIds - source.id,
                         selectedCatalogSourceId = if (resetSelected) null else state.selectedCatalogSourceId,
+                        heroItems = emptyList(),
+                        catalogItems = emptyList(),
+                        catalogFolders = emptyList(),
+                        catalogFolderPath = if (resetSelected) null else state.catalogFolderPath,
+                        catalogPage = 1,
+                        catalogHasMore = false,
                     )
                 }
                 showToast(if (updated.enabled) "已启用「${source.name}」" else "已停用「${source.name}」")
-                loadExplore()
+                loadExplore(forceRefresh = true)
             } catch (error: Throwable) {
                 mutableState.update { it.copy(busySourceIds = it.busySourceIds - source.id) }
                 showToast(error.message ?: "更新片源状态失败")

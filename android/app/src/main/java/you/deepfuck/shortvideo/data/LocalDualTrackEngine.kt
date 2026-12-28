@@ -567,18 +567,12 @@ class LocalDualTrackEngine(
             }
         }
         val healthMap = store.allHealth()
-        val activeEmby = store.listEmbySources().filter {
-            it.enabled && !isCircuitOpen(healthMap[it.id], now)
-        }
-        val activeAlist = store.listAlistSources().filter {
-            it.enabled && !isCircuitOpen(healthMap[it.id], now)
-        }
-        val activeTvBox = tvBoxRepository.sites().filter {
-            it.enabled && !isCircuitOpen(healthMap[it.id], now)
-        }
+        val enabledEmby = store.listEmbySources().filter { it.enabled }
+        val enabledAlist = store.listAlistSources().filter { it.enabled }
+        val enabledTvBox = tvBoxRepository.sites().filter { it.enabled }
 
         if (!sourceId.isNullOrBlank()) {
-            activeEmby.firstOrNull { it.id == sourceId }?.let { src ->
+            enabledEmby.firstOrNull { it.id == sourceId }?.let { src ->
                 return exploreSingleEmby(
                     source = src,
                     now = now,
@@ -588,9 +582,9 @@ class LocalDualTrackEngine(
                     quality = quality,
                     limit = limit,
                     page = safePage,
-                )
+                ).also { recoverSourceCircuitOnBrowseSuccess(src.id, healthMap[src.id], now) }
             }
-            activeTvBox.firstOrNull { it.id == sourceId }?.let { site ->
+            enabledTvBox.firstOrNull { it.id == sourceId }?.let { site ->
                 return exploreSingleTvBox(
                     site = site,
                     healthMap = healthMap,
@@ -601,9 +595,9 @@ class LocalDualTrackEngine(
                     limit = limit,
                     page = safePage,
                     forceRefresh = forceRefresh,
-                )
+                ).also { recoverSourceCircuitOnBrowseSuccess(site.id, healthMap[site.id], now) }
             }
-            activeAlist.firstOrNull { it.id == sourceId }?.let { src ->
+            enabledAlist.firstOrNull { it.id == sourceId }?.let { src ->
                 return exploreSingleAlist(
                     source = src,
                     now = now,
@@ -614,9 +608,25 @@ class LocalDualTrackEngine(
                     quality = quality,
                     limit = limit,
                     page = safePage,
-                )
+                ).also { recoverSourceCircuitOnBrowseSuccess(src.id, healthMap[src.id], now) }
             }
+            // Explicit single-source request must never fall through to all-source aggregation.
+            return V1ExploreResponse(
+                categories = listOf("全部"),
+                hero = emptyList(),
+                items = emptyList(),
+                total = 0,
+                categoryItems = listOf(V1CatalogCategory("", "全部")),
+                folders = emptyList(),
+                currentFolderPath = null,
+                page = safePage,
+                hasMore = false,
+            )
         }
+
+        val activeEmby = enabledEmby.filter { !isCircuitOpen(healthMap[it.id], now) }
+        val activeAlist = enabledAlist.filter { !isCircuitOpen(healthMap[it.id], now) }
+        val activeTvBox = enabledTvBox.filter { !isCircuitOpen(healthMap[it.id], now) }
 
         val wallTvBox = activeTvBox.filter { it.layout != "feed" && it.layout != "live" }
         return exploreAggregated(
@@ -1572,8 +1582,12 @@ class LocalDualTrackEngine(
                 ?: throw IOException("无效的剧集标识")
 
             val resolved = tvBoxRepository.resolvePlayback(binding.detail, binding.lineId, episodeId)
-            val rawFmt = resolved.format ?: inferFormatFromUrl(resolved.playUrl)
-            val format = if (rawFmt.equals("m3u8", ignoreCase = true)) "hls" else rawFmt
+            val initialFmt = normalizePlayFormat(resolved.format) ?: inferFormatFromUrl(resolved.playUrl)
+            val format = if (initialFmt == "unknown") {
+                probeStreamFormat(resolved.playUrl, resolved.requestHeaders)
+            } else {
+                initialFmt
+            }
             V1PlayInfo(
                 itemId = detail.item.id,
                 routeId = selectedRoute.routeId,
@@ -2071,15 +2085,80 @@ class LocalDualTrackEngine(
         else -> "good"
     }
 
+    private fun recoverSourceCircuitOnBrowseSuccess(sourceId: String, raw: LocalSourceHealth?, nowMs: Long) {
+        if (raw == null || (raw.circuitState == "CLOSED" && raw.failCount == 0)) return
+        store.updateHealth(sourceId) { prev ->
+            applyProbeResult(prev, ok = true, latencyMs = prev.latencyMs ?: 60, nowMs = nowMs)
+        }
+    }
+
+    private fun normalizePlayFormat(raw: String?): String? {
+        val clean = raw?.trim()?.trimStart('.')?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() && it != "null" && it != "unknown" }
+            ?: return null
+        return when {
+            clean in setOf("m3u8", "m3u", "hls") || "mpegurl" in clean -> "hls"
+            clean == "mpd" || "dash+xml" in clean -> "mpd"
+            clean in setOf("mp4", "m4v", "mov", "video/mp4") -> "mp4"
+            clean == "mkv" || "matroska" in clean -> "mkv"
+            clean == "webm" || "video/webm" in clean -> "webm"
+            clean in setOf("ts", "m2ts", "video/mp2t") -> "ts"
+            else -> clean
+        }
+    }
+
     private fun inferFormatFromUrl(url: String): String {
         val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         return when {
-            clean.endsWith(".m3u8") -> "hls"
-            clean.endsWith(".mp4") -> "mp4"
+            clean.endsWith(".m3u8") || clean.endsWith(".m3u") -> "hls"
+            clean.endsWith(".mpd") -> "mpd"
+            clean.endsWith(".mp4") || clean.endsWith(".m4v") || clean.endsWith(".mov") -> "mp4"
             clean.endsWith(".mkv") -> "mkv"
+            clean.endsWith(".webm") -> "webm"
             clean.endsWith(".ts") -> "ts"
-            else -> if ("m3u8" in url.lowercase(Locale.ROOT)) "hls" else "mp4"
+            "m3u8" in url.lowercase(Locale.ROOT) -> "hls"
+            else -> "unknown"
         }
+    }
+
+    private fun probeStreamFormat(url: String, headers: Map<String, String>): String {
+        val parsed = url.toHttpUrlOrNull() ?: return "unknown"
+        val reqBuilder = Request.Builder()
+            .url(parsed)
+            .header("Range", "bytes=0-511")
+            .get()
+        var hasUa = false
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank() && !k.equals("Range", ignoreCase = true)) {
+                if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
+                reqBuilder.header(k, v)
+            }
+        }
+        if (!hasUa) {
+            reqBuilder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        }
+        return runCatching {
+            pingClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use "unknown"
+                val ct = resp.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
+                when {
+                    "mpegurl" in ct -> return@use "hls"
+                    "dash+xml" in ct -> return@use "mpd"
+                    "video/mp4" in ct -> return@use "mp4"
+                    "matroska" in ct -> return@use "mkv"
+                    "video/webm" in ct -> return@use "webm"
+                    "video/mp2t" in ct -> return@use "ts"
+                }
+                val source = resp.body?.source() ?: return@use "unknown"
+                source.request(512L)
+                val peekLen = minOf(source.buffer.size, 512L).toInt()
+                if (peekLen <= 0) return@use "unknown"
+                val head = source.buffer.clone().readByteArray(peekLen.toLong())
+                    .toString(Charsets.UTF_8)
+                    .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                if (head.startsWith("#EXTM3U")) "hls" else "unknown"
+            }
+        }.getOrDefault("unknown")
     }
 
     private sealed class SourceCandidate {

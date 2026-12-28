@@ -903,7 +903,9 @@ class TvBoxRepository(
             durationSeconds = null,
             playUrl = url.toString(),
             posterUrl = detail.movie.posterUrl,
-            format = resolved?.optString("format")?.takeIf { it.isNotBlank() } ?: format(url.encodedPath),
+            format = resolved?.optString("format")
+                ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                ?: format(url.encodedPath),
             requestHeaders = tvBoxHeaders(resolved?.opt("header")),
         )
     }
