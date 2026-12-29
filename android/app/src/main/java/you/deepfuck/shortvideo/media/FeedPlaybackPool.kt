@@ -48,6 +48,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import you.deepfuck.shortvideo.data.TvBoxFeedItem
+import you.deepfuck.shortvideo.logging.PlaybackErrorReporter
+import you.deepfuck.shortvideo.logging.PlaybackTelemetryContext
 
 data class FeedPlayerSnapshot(
     val activeSlotIndex: Int = 0,
@@ -75,8 +77,10 @@ class FeedPlaybackPool(
     context: Context,
     private val preferredRouteNameProvider: ((sourceId: String) -> String?)? = null,
     private val onRouteSucceeded: ((sourceId: String, routeName: String) -> Unit)? = null,
+    private val sourceNameProvider: ((sourceId: String) -> String)? = null,
 ) {
     private val appContext = context.applicationContext
+    private val errorReporter = PlaybackErrorReporter.get(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = MediaCacheStore.get(appContext)
     private val cacheKeyFactory = StableCacheKeyFactory()
@@ -117,7 +121,9 @@ class FeedPlaybackPool(
         val normalizer = LoudnessNormalizerAudioProcessor(initialEnabled = true)
         val player: ExoPlayer = createFeedPlayer(normalizer)
         var itemId: String? = null
+        var itemTitle: String = ""
         var sourceId: String = ""
+        var sourceName: String = ""
         var playUrl: String = ""
         var routeName: String = ""
         var orderedRoutes: List<Pair<String, String>> = emptyList()
@@ -161,6 +167,25 @@ class FeedPlaybackPool(
                     override fun onPlayerError(playbackException: PlaybackException) {
                         if (tryNextRouteOnFailure()) return
                         error = playbackException.errorCodeName
+                        val fmt = if (StreamRedirectResolver.isHlsUrl(playUrl)) "m3u8" else inferFeedFormat(playUrl)
+                        errorReporter.reportPlayerError(
+                            stage = "feed_player_error",
+                            telemetry = PlaybackTelemetryContext(
+                                sourceId = sourceId,
+                                sourceName = sourceName,
+                                vodId = itemId.orEmpty(),
+                                vodTitle = itemTitle,
+                                lineName = routeName,
+                                episodeName = "",
+                            ),
+                            fallbackTitle = itemTitle,
+                            fallbackVodId = itemId,
+                            playUrl = playUrl,
+                            format = fmt,
+                            positionMs = player.currentPosition.coerceAtLeast(0L),
+                            durationMs = player.duration,
+                            error = playbackException,
+                        )
                         if (activeSlotIndex == index) publish()
                     }
                 },
@@ -196,7 +221,9 @@ class FeedPlaybackPool(
             val routes = resolveOrderedFeedRoutes(item, feedSourceId)
             val chosen = routes.firstOrNull()
             itemId = item.id
+            itemTitle = item.title
             sourceId = feedSourceId
+            sourceName = sourceNameProvider?.invoke(feedSourceId).orEmpty()
             orderedRoutes = routes
             routeCursor = 0
             routeName = chosen?.first.orEmpty()
@@ -222,7 +249,9 @@ class FeedPlaybackPool(
 
         fun clear() {
             itemId = null
+            itemTitle = ""
             sourceId = ""
+            sourceName = ""
             playUrl = ""
             routeName = ""
             orderedRoutes = emptyList()
@@ -250,6 +279,20 @@ class FeedPlaybackPool(
         val matchIdx = base.indexOfFirst { it.first.equals(preferred, ignoreCase = true) }
         if (matchIdx <= 0) return base
         return listOf(base[matchIdx]) + base.filterIndexed { i, _ -> i != matchIdx }
+    }
+
+    private fun inferFeedFormat(url: String): String {
+        val path = url.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.ROOT)
+            ?: url.substringBefore('?').lowercase(Locale.ROOT)
+        return when {
+            path.endsWith(".m3u8") || path.endsWith(".m3u") -> "m3u8"
+            path.endsWith(".mp4") -> "mp4"
+            path.endsWith(".flv") -> "flv"
+            path.endsWith(".mkv") -> "mkv"
+            path.endsWith(".webm") -> "webm"
+            path.endsWith(".ts") -> "ts"
+            else -> "unknown"
+        }
     }
 
     private val slots: Array<Slot> = arrayOf(Slot(0), Slot(1))

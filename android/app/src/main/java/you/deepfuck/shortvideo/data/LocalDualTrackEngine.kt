@@ -18,6 +18,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import you.deepfuck.shortvideo.logging.PlaybackErrorReporter
 
 /**
  * Pure local Dual-Track media engine running directly on the Android device:
@@ -35,6 +36,7 @@ class LocalDualTrackEngine(
     private val embyClient: LocalEmbyClient = LocalEmbyClient(store = store, httpClient = httpClient),
 ) {
     private val appContext = context.applicationContext
+    private val errorReporter = PlaybackErrorReporter.get(appContext)
     private val pingClient: OkHttpClient = httpClient.newBuilder()
         .connectTimeout(3500, TimeUnit.MILLISECONDS)
         .readTimeout(3500, TimeUnit.MILLISECONDS)
@@ -1496,122 +1498,163 @@ class LocalDualTrackEngine(
         }
     }
 
+    fun sourceDisplayName(sourceId: String): String {
+        val raw = sourceId.trim()
+        if (raw.isEmpty()) return ""
+        val stripped = raw.removePrefix("tvbox:").removePrefix("alist:").removePrefix("emby:")
+        tvBoxRepository.config()?.sites?.firstOrNull { it.id == stripped || it.id == raw }?.let { return it.name }
+        store.getAlistSource(stripped)?.let { return it.name }
+        store.getEmbySource(stripped)?.let { return it.name }
+        return raw
+    }
+
     fun playInfo(
         itemId: String,
         routeId: String? = null,
         episode: Int = 1,
         bypassCache: Boolean = false,
     ): V1PlayInfo {
-        val detail = detailCache[itemId] ?: detail(itemId)
-        val selectedRoute = routeId?.let { target ->
-            detail.routes.firstOrNull { it.routeId == target }
-        } ?: detail.routes.firstOrNull { !it.isOpenCircuit }
-            ?: detail.routes.firstOrNull()
-            ?: throw IOException("当前影片暂无可用播放线路")
+        var resolvedDetail: V1MediaDetail? = null
+        var selectedRoute: V1MediaRoute? = null
+        var targetEpisode: V1EpisodeItem? = null
+        var reportedByTvBox = false
+        try {
+            val detail = detailCache[itemId] ?: detail(itemId)
+            resolvedDetail = detail
+            val route = routeId?.let { target ->
+                detail.routes.firstOrNull { it.routeId == target }
+            } ?: detail.routes.firstOrNull { !it.isOpenCircuit }
+                ?: detail.routes.firstOrNull()
+                ?: throw IOException("当前影片暂无可用播放线路")
+            selectedRoute = route
 
-        val epIndex = (episode.coerceAtLeast(1) - 1)
-            .coerceIn(0, (selectedRoute.episodes.size - 1).coerceAtLeast(0))
-        val targetEpisode = selectedRoute.episodes.getOrNull(epIndex)
-            ?: throw IOException("线路「${selectedRoute.shortName}」没有第 $episode 集")
+            val epIndex = (episode.coerceAtLeast(1) - 1)
+                .coerceIn(0, (route.episodes.size - 1).coerceAtLeast(0))
+            val ep = route.episodes.getOrNull(epIndex)
+                ?: throw IOException("线路「${route.shortName}」没有第 $episode 集")
+            targetEpisode = ep
 
-        val cacheKey = "${detail.item.id}|${selectedRoute.routeId}|${targetEpisode.num}"
-        val now = nowMs()
-        if (!bypassCache) {
-            val cached = playInfoCache[cacheKey]
-            if (cached != null && now - cached.fetchedAtMs <= PLAY_INFO_CACHE_TTL_MS) {
-                return cached.info
-            }
-        } else {
-            playInfoCache.remove(cacheKey)
-        }
-
-        val fallbackChain = detail.routes
-            .filter { it.routeId != selectedRoute.routeId }
-            .map { V1FallbackRouteRef(it.routeId, it.shortName, it.provider) }
-
-        val resultInfo: V1PlayInfo = if (selectedRoute.isEmbyTrack) {
-            val embySource = store.getEmbySource(selectedRoute.sourceId)
-                ?: throw IOException("Emby 片源已被移除")
-            val binding = embyRouteBindings[selectedRoute.routeId]
-            val target = binding?.episodeTargets?.get(targetEpisode.num)
-                ?: binding?.episodeTargets?.values?.elementAtOrNull(epIndex)
-                ?: EmbyPlayableTarget(targetEpisode.episodeId, null)
-            val resolved = (if (!bypassCache) embyClient.buildFastDirectStream(embySource, target) else null)
-                ?: embyClient.resolvePlayInfo(
-                    source = embySource,
-                    playableItemId = target.playableItemId,
-                    preferredMediaSourceId = target.mediaSourceId,
-                )
-            resolved.mediaSourceId?.let { msId ->
-                activeEmbyMediaSourceByRouteEp["${selectedRoute.routeId}:${targetEpisode.num}"] = msId
-            }
-            V1PlayInfo(
-                itemId = detail.item.id,
-                routeId = selectedRoute.routeId,
-                sourceId = selectedRoute.sourceId,
-                episode = targetEpisode.num,
-                playMode = resolved.playMode,
-                mediaUrl = resolved.mediaUrl,
-                format = resolved.format,
-                playbackHeaders = resolved.headers,
-                audioTracks = emptyList(),
-                fallbackChain = fallbackChain,
-                externalSubtitles = resolved.externalSubtitles,
-            )
-        } else if (selectedRoute.isAlistTrack) {
-            val alistSource = store.getAlistSource(selectedRoute.sourceId)
-                ?: throw IOException("AList 片源已被移除")
-            val (rawUrl, headers) = alistClient.resolvePlayUrl(alistSource, targetEpisode.episodeId)
-            val format = inferFormatFromUrl(rawUrl)
-            V1PlayInfo(
-                itemId = detail.item.id,
-                routeId = selectedRoute.routeId,
-                sourceId = selectedRoute.sourceId,
-                episode = targetEpisode.num,
-                playMode = "direct",
-                mediaUrl = rawUrl,
-                format = format,
-                playbackHeaders = headers,
-                audioTracks = emptyList(),
-                fallbackChain = fallbackChain,
-            )
-        } else {
-            val binding = tvBoxRouteBindings[selectedRoute.routeId]
-                ?: throw IOException("请先重新打开详情页再播放")
-            val episodeId = targetEpisode.episodeId.substringAfterLast(":").toLongOrNull()
-                ?: throw IOException("无效的剧集标识")
-
-            val resolved = tvBoxRepository.resolvePlayback(binding.detail, binding.lineId, episodeId)
-            val initialFmt = normalizePlayFormat(resolved.format) ?: inferFormatFromUrl(resolved.playUrl)
-            val format = if (initialFmt == "unknown") {
-                probeStreamFormat(resolved.playUrl, resolved.requestHeaders)
+            val cacheKey = "${detail.item.id}|${route.routeId}|${ep.num}"
+            val now = nowMs()
+            if (!bypassCache) {
+                val cached = playInfoCache[cacheKey]
+                if (cached != null && now - cached.fetchedAtMs <= PLAY_INFO_CACHE_TTL_MS) {
+                    return cached.info
+                }
             } else {
-                initialFmt
+                playInfoCache.remove(cacheKey)
             }
-            V1PlayInfo(
-                itemId = detail.item.id,
-                routeId = selectedRoute.routeId,
-                sourceId = selectedRoute.sourceId,
-                episode = targetEpisode.num,
-                playMode = "direct",
-                mediaUrl = resolved.playUrl,
-                format = format,
-                playbackHeaders = resolved.requestHeaders,
-                audioTracks = emptyList(),
-                fallbackChain = fallbackChain,
-            )
-        }
 
-        if (playInfoCache.size >= 32) {
-            playInfoCache.entries
-                .filter { now - it.value.fetchedAtMs > PLAY_INFO_CACHE_TTL_MS }
-                .forEach { playInfoCache.remove(it.key) }
-            if (playInfoCache.size >= 32) {
-                playInfoCache.entries.minByOrNull { it.value.fetchedAtMs }?.let { playInfoCache.remove(it.key) }
+            val fallbackChain = detail.routes
+                .filter { it.routeId != route.routeId }
+                .map { V1FallbackRouteRef(it.routeId, it.shortName, it.provider) }
+
+            val resultInfo: V1PlayInfo = if (route.isEmbyTrack) {
+                val embySource = store.getEmbySource(route.sourceId)
+                    ?: throw IOException("Emby 片源已被移除")
+                val binding = embyRouteBindings[route.routeId]
+                val target = binding?.episodeTargets?.get(ep.num)
+                    ?: binding?.episodeTargets?.values?.elementAtOrNull(epIndex)
+                    ?: EmbyPlayableTarget(ep.episodeId, null)
+                val resolved = (if (!bypassCache) embyClient.buildFastDirectStream(embySource, target) else null)
+                    ?: embyClient.resolvePlayInfo(
+                        source = embySource,
+                        playableItemId = target.playableItemId,
+                        preferredMediaSourceId = target.mediaSourceId,
+                    )
+                resolved.mediaSourceId?.let { msId ->
+                    activeEmbyMediaSourceByRouteEp["${route.routeId}:${ep.num}"] = msId
+                }
+                V1PlayInfo(
+                    itemId = detail.item.id,
+                    routeId = route.routeId,
+                    sourceId = route.sourceId,
+                    episode = ep.num,
+                    playMode = resolved.playMode,
+                    mediaUrl = resolved.mediaUrl,
+                    format = resolved.format,
+                    playbackHeaders = resolved.headers,
+                    audioTracks = emptyList(),
+                    fallbackChain = fallbackChain,
+                    externalSubtitles = resolved.externalSubtitles,
+                )
+            } else if (route.isAlistTrack) {
+                val alistSource = store.getAlistSource(route.sourceId)
+                    ?: throw IOException("AList 片源已被移除")
+                val (rawUrl, headers) = alistClient.resolvePlayUrl(alistSource, ep.episodeId)
+                val format = inferFormatFromUrl(rawUrl)
+                V1PlayInfo(
+                    itemId = detail.item.id,
+                    routeId = route.routeId,
+                    sourceId = route.sourceId,
+                    episode = ep.num,
+                    playMode = "direct",
+                    mediaUrl = rawUrl,
+                    format = format,
+                    playbackHeaders = headers,
+                    audioTracks = emptyList(),
+                    fallbackChain = fallbackChain,
+                )
+            } else {
+                val binding = tvBoxRouteBindings[route.routeId]
+                    ?: throw IOException("请先重新打开详情页再播放")
+                val episodeId = ep.episodeId.substringAfterLast(":").toLongOrNull()
+                    ?: throw IOException("无效的剧集标识")
+
+                val resolved = try {
+                    tvBoxRepository.resolvePlayback(binding.detail, binding.lineId, episodeId)
+                } catch (err: Throwable) {
+                    reportedByTvBox = true
+                    throw err
+                }
+                val initialFmt = normalizePlayFormat(resolved.format) ?: inferFormatFromUrl(resolved.playUrl)
+                val format = if (initialFmt == "unknown") {
+                    probeStreamFormat(resolved.playUrl, resolved.requestHeaders)
+                } else {
+                    initialFmt
+                }
+                V1PlayInfo(
+                    itemId = detail.item.id,
+                    routeId = route.routeId,
+                    sourceId = route.sourceId,
+                    episode = ep.num,
+                    playMode = "direct",
+                    mediaUrl = resolved.playUrl,
+                    format = format,
+                    playbackHeaders = resolved.requestHeaders,
+                    audioTracks = emptyList(),
+                    fallbackChain = fallbackChain,
+                )
             }
+
+            if (playInfoCache.size >= 32) {
+                playInfoCache.entries
+                    .filter { now - it.value.fetchedAtMs > PLAY_INFO_CACHE_TTL_MS }
+                    .forEach { playInfoCache.remove(it.key) }
+                if (playInfoCache.size >= 32) {
+                    playInfoCache.entries.minByOrNull { it.value.fetchedAtMs }?.let { playInfoCache.remove(it.key) }
+                }
+            }
+            playInfoCache[cacheKey] = CachedPlayInfo(resultInfo, now)
+            return resultInfo
+        } catch (error: Throwable) {
+            if (!reportedByTvBox && error !is java.util.concurrent.CancellationException && error !is kotlinx.coroutines.CancellationException) {
+                val srcId = selectedRoute?.sourceId.orEmpty()
+                errorReporter.reportResolveFailure(
+                    stage = "play_info",
+                    sourceId = srcId,
+                    sourceName = if (srcId.isNotBlank()) sourceDisplayName(srcId) else selectedRoute?.name.orEmpty(),
+                    vodId = resolvedDetail?.item?.id ?: itemId,
+                    vodTitle = resolvedDetail?.item?.title.orEmpty(),
+                    lineName = selectedRoute?.shortName ?: routeId.orEmpty(),
+                    episodeName = targetEpisode?.name ?: "第${episode}集",
+                    playUrl = "",
+                    errorCode = "PLAY_INFO_FAILED",
+                    throwable = error,
+                )
+            }
+            throw error
         }
-        playInfoCache[cacheKey] = CachedPlayInfo(resultInfo, now)
-        return resultInfo
     }
 
     fun reportEmbyPlayback(

@@ -1,0 +1,179 @@
+name: Android Release APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/app/build.gradle.kts"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Release notes (optional; defaults to latest commit message)"
+        required: false
+        default: ""
+      force_republish:
+        description: "Replace existing Release asset if tag already exists"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          if [[ -z "$VERSION_NAME" || -z "$VERSION_CODE" ]]; then
+            echo "::error::Failed to parse versionName or versionCode from android/app/build.gradle.kts"
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          APK_NAME="deepfuck-android-v${VERSION_NAME}.apk"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Detected ${TAG} (versionCode=${VERSION_CODE}) -> ${APK_NAME}"
+
+      - name: Check if Release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          FORCE="${{ inputs.force_republish || 'false' }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [[ "$FORCE" != "true" && "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "branch" ]]; then
+              echo "Release ${TAG} already exists; skipping automatic branch build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        if: steps.check_release.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        if: steps.check_release.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing keystore & write signing.properties
+        if: steps.check_release.outputs.should_build == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_STORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "::error::Missing required repository secret: ${var}"
+              exit 1
+            fi
+          done
+          mkdir -p android/signing
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/signing/release.keystore
+          cat > android/signing.properties <<EOF
+          storeFile=signing/release.keystore
+          storePassword=${ANDROID_STORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+
+      - name: Build Release APK
+        if: steps.check_release.outputs.should_build == 'true'
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Prepare APK & SHA256
+        if: steps.check_release.outputs.should_build == 'true'
+        id: artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          cp android/app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          SHA256=$(sha256sum "${APK_NAME}" | awk '{print $1}')
+          SIZE=$(stat -c%s "${APK_NAME}")
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size=${SIZE}" >> "$GITHUB_OUTPUT"
+          echo "Built ${APK_NAME} (${SIZE} bytes, sha256=${SHA256})"
+
+      - name: Publish GitHub Release
+        if: steps.check_release.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION_CODE="${{ steps.meta.outputs.version_code }}"
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          SHA256="${{ steps.artifact.outputs.sha256 }}"
+          SIZE="${{ steps.artifact.outputs.size }}"
+
+          if [[ -n "${CUSTOM_NOTES}" ]]; then
+            BODY="${CUSTOM_NOTES}"
+          else
+            BODY="$(git log -1 --pretty=%B)"
+          fi
+
+          FULL_NOTES=$(cat <<EOF
+          ${BODY}
+
+          ---
+          - **versionCode**: \`${VERSION_CODE}\`
+          - **APK**: \`${APK_NAME}\` (${SIZE} bytes)
+          - **SHA256**: \`${SHA256}\`
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${APK_NAME}" --clobber
+            gh release edit "$TAG" --notes "$FULL_NOTES"
+          else
+            gh release create "$TAG" "${APK_NAME}" --title "$TAG" --notes "$FULL_NOTES"
+          fi
+
+      - name: Clean up signing files
+        if: always()
+        shell: bash
+        run: |
+          rm -f android/signing/release.keystore android/signing.properties

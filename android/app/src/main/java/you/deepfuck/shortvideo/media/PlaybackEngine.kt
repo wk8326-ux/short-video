@@ -70,6 +70,8 @@ import you.deepfuck.shortvideo.data.V1AudioTrack
 import you.deepfuck.shortvideo.data.V1ExternalSubtitle
 import you.deepfuck.shortvideo.data.V1SubtitleTrack
 import you.deepfuck.shortvideo.logging.AppLogStore
+import you.deepfuck.shortvideo.logging.PlaybackErrorReporter
+import you.deepfuck.shortvideo.logging.PlaybackTelemetryContext
 
 data class PlayerSnapshot(
     val mediaId: Long? = null,
@@ -524,6 +526,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val logs = AppLogStore.get(context)
+    private val errorReporter = PlaybackErrorReporter.get(context)
     private val cache = MediaCacheStore.get(context)
     private val cacheKeyFactory = StableCacheKeyFactory()
     private val resolvedPlayUrls = ResolvedPlayUrlCache(ttlMs = RESOLVED_URL_TTL_MS)
@@ -531,6 +534,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
     private val forceRefreshMediaIds = ConcurrentHashMap.newKeySet<Long>()
     private val forceRefreshStreamUrls = ConcurrentHashMap.newKeySet<String>()
     private var currentEntry: MediaEntry? = null
+    private var currentTelemetry: PlaybackTelemetryContext? = null
     private var currentUseDiskCache: Boolean = true
     private var currentCloudAcceleration: Boolean = false
     private var currentUseRedirectCache: Boolean = false
@@ -729,7 +733,21 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                         "media=${currentEntry?.id} code=${error.errorCodeName}",
                         error,
                     )
-                    if (!retryWithFreshRedirect(error)) publish(error.errorCodeName)
+                    if (!retryWithFreshRedirect(error)) {
+                        val entry = currentEntry
+                        errorReporter.reportPlayerError(
+                            stage = "player_error",
+                            telemetry = currentTelemetry,
+                            fallbackTitle = entry?.title,
+                            fallbackVodId = entry?.id?.toString(),
+                            playUrl = entry?.playUrl,
+                            format = entry?.format,
+                            positionMs = player.currentPosition.coerceAtLeast(0L),
+                            durationMs = player.duration,
+                            error = error,
+                        )
+                        publish(error.errorCodeName)
+                    }
                 }
             },
         )
@@ -745,7 +763,9 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         enableCloudAcceleration: Boolean = false,
         useRedirectCache: Boolean = enableCloudAcceleration,
         normalizeLoudness: Boolean = false,
+        telemetry: PlaybackTelemetryContext? = null,
     ): Boolean {
+        currentTelemetry = telemetry
         loudnessNormalizer.enabled = normalizeLoudness
         playbackError.clear()
         val normalizedQueue = normalizeQueue(entry, queue)
@@ -903,6 +923,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
         useRedirectCache: Boolean = enableCloudAcceleration,
         externalSubtitles: List<V1ExternalSubtitle> = emptyList(),
         normalizeLoudness: Boolean = false,
+        telemetry: PlaybackTelemetryContext? = null,
     ): Boolean {
         val cleanFormat = if (isHls) {
             "m3u8"
@@ -930,6 +951,7 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
             enableCloudAcceleration = enableCloudAcceleration,
             useRedirectCache = useRedirectCache,
             normalizeLoudness = normalizeLoudness,
+            telemetry = telemetry,
         )
     }
 

@@ -63,6 +63,7 @@ import you.deepfuck.shortvideo.data.V1SourceFilter
 import you.deepfuck.shortvideo.data.V1ThemeMode
 import you.deepfuck.shortvideo.data.V1WatchHistoryRecord
 import you.deepfuck.shortvideo.logging.AppLogStore
+import you.deepfuck.shortvideo.logging.PlaybackTelemetryContext
 import you.deepfuck.shortvideo.media.FeedPlaybackPool
 import you.deepfuck.shortvideo.media.PlaybackEngine
 import you.deepfuck.shortvideo.media.PlaybackEngineProvider
@@ -243,6 +244,7 @@ class DualTrackViewModel internal constructor(
                     runCatching { engine.savePreferredRouteName("feed:$srcId", routeName) }
                 }
             },
+            sourceNameProvider = { srcId -> engine.sourceDisplayName(srcId) },
         )
     }
     private var feedPoolInitialized = false
@@ -1193,6 +1195,10 @@ class DualTrackViewModel internal constructor(
                 randomPlayLoading = false,
             )
         }
+        val randomSourceId = selectedRoute?.sourceId ?: pick.playInfo.sourceId
+        val randomEpName = selectedRoute?.episodes
+            ?.firstOrNull { it.num == pick.episode }?.name
+            ?: "第${pick.episode}集"
         val started = playback.playStream(
             mediaKey = mediaKey,
             title = "${pick.detail.item.title}$epLabel",
@@ -1207,6 +1213,14 @@ class DualTrackViewModel internal constructor(
             useRedirectCache = useRedirectCache,
             externalSubtitles = pick.playInfo.externalSubtitles,
             normalizeLoudness = !isCloudTrack,
+            telemetry = PlaybackTelemetryContext(
+                sourceId = randomSourceId,
+                sourceName = engine.sourceDisplayName(randomSourceId),
+                vodId = pick.detail.item.id,
+                vodTitle = pick.detail.item.title,
+                lineName = selectedRoute?.shortName ?: resolvedRouteId,
+                episodeName = randomEpName,
+            ),
         )
         if (!started) {
             triggerAutomaticFallback(errorReason = "RANDOM_PLAY_INIT_FAILED", failedRouteId = resolvedRouteId)
@@ -1587,6 +1601,10 @@ class DualTrackViewModel internal constructor(
                 val mediaKey = "${detail.item.id}:$routeId:$episode".hashCode().toLong()
                     .let { if (it == 0L) 1L else kotlin.math.abs(it) }
                 val epLabel = if (detail.item.episodesCount > 1) " 第${episode}集" else ""
+                val activeSourceId = selectedRoute?.sourceId ?: info.sourceId
+                val activeEpName = selectedRoute?.episodes
+                    ?.firstOrNull { it.num == episode }?.name
+                    ?: "第${episode}集"
                 val started = playback.playStream(
                     mediaKey = mediaKey,
                     title = "${detail.item.title}$epLabel",
@@ -1602,6 +1620,14 @@ class DualTrackViewModel internal constructor(
                     useRedirectCache = useRedirectCache,
                     externalSubtitles = info.externalSubtitles,
                     normalizeLoudness = !isCloudTrack,
+                    telemetry = PlaybackTelemetryContext(
+                        sourceId = activeSourceId,
+                        sourceName = engine.sourceDisplayName(activeSourceId),
+                        vodId = detail.item.id,
+                        vodTitle = detail.item.title,
+                        lineName = selectedRoute?.shortName ?: resolvedRouteId,
+                        episodeName = activeEpName,
+                    ),
                 )
                 if (!started) {
                     throw IllegalStateException("Media3 初始化播放失败")

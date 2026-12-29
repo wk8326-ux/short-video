@@ -24,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import you.deepfuck.shortvideo.logging.PlaybackErrorReporter
 import you.deepfuck.shortvideo.media.Ipv4PreferredDns
 
 internal fun defaultTvBoxHttpClient(): OkHttpClient = OkHttpClient.Builder()
@@ -49,6 +50,7 @@ class TvBoxRepository(
 ) {
     private val store = TvBoxStore(context)
     private val appContext = context.applicationContext
+    private val errorReporter = PlaybackErrorReporter.get(appContext)
     private val movieSources = ConcurrentHashMap<Long, String>()
     private val pendingCalls = ConcurrentHashMap.newKeySet<Call>()
     private val requestGeneration = AtomicLong(0L)
@@ -868,46 +870,80 @@ class TvBoxRepository(
 
     /** Pass the selected line and episode explicitly; parser/spider URLs are never sent to a backend. */
     fun resolvePlayback(detail: TvBoxDetail, lineId: String, episodeId: Long): MediaEntry {
-        val site = site(detail.sourceId)
-        val line = detail.playLines.firstOrNull { it.id == lineId }
-            ?: throw TvBoxPlaybackException("所选播放线路不存在")
-        val episode = line.episodes.firstOrNull { it.id == episodeId }
-            ?: throw TvBoxPlaybackException("线路「${line.name}」中没有所选剧集")
-        var resolved = when (site.type) {
-            3 -> spiders.player(site, line.name, episode.url)
-            4 -> resolveT4Playback(site, line.name, episode.url)
-            else -> null
-        }
-        val playUrlPrefix = resolved?.optString("playUrl")
-            ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-            .orEmpty()
-        var rawUrl = (playUrlPrefix + (resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url)).trim()
-        val parse = resolved?.optInt("parse", 0) ?: 0
-        val looksLikeHtmlPage = rawUrl.substringBefore('?').substringBefore('#')
-            .let { it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true) }
-        if (parse != 0 || (resolved == null && looksLikeHtmlPage)) {
-            rawUrl.toHttpUrlOrNull()
-                ?: throw TvBoxPlaybackException("剧集「${episode.name}」返回了无效的网页解析地址，请切换线路")
-            resolved = spiders.sniff(rawUrl, tvBoxHeaders(resolved?.opt("header")))
-            rawUrl = resolved?.optString("url")?.trim().orEmpty()
-        }
-        val url = rawUrl.toHttpUrlOrNull() ?: run {
-            val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]{0,23}:").find(rawUrl)?.value?.removeSuffix(":") ?: "无协议"
-            throw TvBoxPlaybackException("剧集「${episode.name}」未解析成视频地址（${if (site.type == 3) "爬虫返回" else "片源返回"}：$scheme），请重试或切换线路")
-        }
-        return MediaEntry(
-            id = episode.id,
-            title = if (line.episodes.size == 1) detail.movie.title else "${detail.movie.title} - ${episode.name}",
-            size = 0L,
-            modified = detail.movie.modified,
-            durationSeconds = null,
-            playUrl = url.toString(),
-            posterUrl = detail.movie.posterUrl,
-            format = resolved?.optString("format")
+        var siteName = ""
+        var lineName = ""
+        var episodeName = ""
+        var lastRawUrl = ""
+        try {
+            val site = site(detail.sourceId)
+            siteName = site.name
+            val line = detail.playLines.firstOrNull { it.id == lineId }
+                ?: throw TvBoxPlaybackException("所选播放线路不存在")
+            lineName = line.name
+            val episode = line.episodes.firstOrNull { it.id == episodeId }
+                ?: throw TvBoxPlaybackException("线路「${line.name}」中没有所选剧集")
+            episodeName = episode.name
+            lastRawUrl = episode.url
+            var resolved = when (site.type) {
+                3 -> spiders.player(site, line.name, episode.url)
+                4 -> resolveT4Playback(site, line.name, episode.url)
+                else -> null
+            }
+            val playUrlPrefix = resolved?.optString("playUrl")
                 ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-                ?: format(url.encodedPath),
-            requestHeaders = tvBoxHeaders(resolved?.opt("header")),
-        )
+                .orEmpty()
+            var rawUrl = (playUrlPrefix + (resolved?.optString("url")?.takeIf { it.isNotBlank() } ?: episode.url)).trim()
+            lastRawUrl = rawUrl
+            val parse = resolved?.optInt("parse", 0) ?: 0
+            val looksLikeHtmlPage = rawUrl.substringBefore('?').substringBefore('#')
+                .let { it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true) }
+            if (parse != 0 || (resolved == null && looksLikeHtmlPage)) {
+                rawUrl.toHttpUrlOrNull()
+                    ?: throw TvBoxPlaybackException("剧集「${episode.name}」返回了无效的网页解析地址，请切换线路")
+                resolved = spiders.sniff(rawUrl, tvBoxHeaders(resolved?.opt("header")))
+                rawUrl = resolved?.optString("url")?.trim().orEmpty()
+                lastRawUrl = rawUrl
+            }
+            val url = rawUrl.toHttpUrlOrNull() ?: run {
+                val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]{0,23}:").find(rawUrl)?.value?.removeSuffix(":") ?: "无协议"
+                throw TvBoxPlaybackException("剧集「${episode.name}」未解析成视频地址（${if (site.type == 3) "爬虫返回" else "片源返回"}：$scheme），请重试或切换线路")
+            }
+            return MediaEntry(
+                id = episode.id,
+                title = if (line.episodes.size == 1) detail.movie.title else "${detail.movie.title} - ${episode.name}",
+                size = 0L,
+                modified = detail.movie.modified,
+                durationSeconds = null,
+                playUrl = url.toString(),
+                posterUrl = detail.movie.posterUrl,
+                format = resolved?.optString("format")
+                    ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    ?: format(url.encodedPath),
+                requestHeaders = tvBoxHeaders(resolved?.opt("header")),
+            )
+        } catch (error: Throwable) {
+            if (error !is CancellationException && error !is kotlinx.coroutines.CancellationException) {
+                val code = when (error) {
+                    is TvBoxHttpException -> "TVBOX_HTTP_${error.statusCode}"
+                    is TvBoxPlaybackException -> "RESOLVE_PLAYBACK_INVALID_URL"
+                    is TvBoxProtocolException -> "RESOLVE_PLAYBACK_PROTOCOL_ERROR"
+                    else -> "RESOLVE_PLAYBACK_FAILED"
+                }
+                errorReporter.reportResolveFailure(
+                    stage = "resolve_playback",
+                    sourceId = detail.sourceId,
+                    sourceName = siteName,
+                    vodId = detail.remoteId,
+                    vodTitle = detail.movie.title,
+                    lineName = lineName.ifBlank { lineId },
+                    episodeName = episodeName,
+                    playUrl = lastRawUrl,
+                    errorCode = code,
+                    throwable = error,
+                )
+            }
+            throw error
+        }
     }
 
     fun settings(): TvBoxSettings = store.settings()
