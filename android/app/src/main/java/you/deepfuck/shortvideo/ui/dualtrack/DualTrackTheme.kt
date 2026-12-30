@@ -97,9 +97,11 @@ val LocalDualTrackColors = staticCompositionLocalOf { DarkPalette }
 @Composable
 fun DualTrackTheme(
     mode: V1ThemeMode,
+    motionSkinEnabled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val palette = if (mode == V1ThemeMode.DARK) DarkPalette else LightPalette
+    val motionSkin = if (motionSkinEnabled) MotionSkinConfig.Motion else MotionSkinConfig.Default
     val colorScheme = if (palette.isDark) {
         darkColorScheme(
             primary = palette.accent,
@@ -146,7 +148,10 @@ fun DualTrackTheme(
         )
     }
 
-    CompositionLocalProvider(LocalDualTrackColors provides palette) {
+    CompositionLocalProvider(
+        LocalDualTrackColors provides palette,
+        LocalMotionSkin provides motionSkin,
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             content = content,

@@ -96,6 +96,7 @@ internal fun DetailScreen(
     onOpenSimilar: (V1MediaItem) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
     var reverseOrder by remember(detail?.item?.id) { mutableStateOf(false) }
     var epPage by remember(detail?.item?.id) { mutableIntStateOf(0) }
     var synopsisExpanded by remember(detail?.item?.id) { mutableStateOf(false) }
@@ -170,10 +171,25 @@ internal fun DetailScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 item {
+                    var heroEntered by remember(item.id) { mutableStateOf(!motionSkin.enabled) }
+                    LaunchedEffect(item.id, motionSkin.enabled) {
+                        if (motionSkin.enabled) heroEntered = true
+                    }
+                    val heroScale by animateFloatAsState(
+                        targetValue = if (heroEntered) 1f else 0.95f,
+                        animationSpec = tween(durationMillis = motionSkin.expandDurationMs),
+                        label = "detail_hero_settle",
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
+                            .graphicsLayer {
+                                if (motionSkin.enabled) {
+                                    scaleX = heroScale
+                                    scaleY = heroScale
+                                }
+                            }
                             .clip(RoundedCornerShape(12.dp))
                             .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp)),
                     ) {
@@ -363,7 +379,7 @@ internal fun DetailScreen(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(colors.bgCard)
                                     .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
-                                    .clickable(onClick = onOpenRoutes),
+                                    .skinBounceClickable(haptic = true, onClick = onOpenRoutes),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -425,7 +441,8 @@ internal fun DetailScreen(
                             .clip(RoundedCornerShape(10.dp))
                             .background(colors.bgCard)
                             .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
-                            .clickable { synopsisExpanded = !synopsisExpanded }
+                            .skinExpandContent()
+                            .skinBounceClickable(isCard = true) { synopsisExpanded = !synopsisExpanded }
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {

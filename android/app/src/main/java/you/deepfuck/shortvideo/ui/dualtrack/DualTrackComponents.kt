@@ -168,11 +168,18 @@ internal fun PosterCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .bounceClickable(pressedScale = 0.96f, onClick = onClick),
+            .then(
+                if (motionSkin.enabled) {
+                    Modifier.skinBounceClickable(isCard = true, onClick = onClick)
+                } else {
+                    Modifier.bounceClickable(pressedScale = 0.96f, onClick = onClick)
+                },
+            ),
     ) {
         Box(
             modifier = Modifier

@@ -77,7 +77,13 @@ internal fun FavoritesScreen(
                     fontSize = 13.sp,
                 )
             }
-            IconButton(onClick = onOpenHistory) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .skinBounceClickable(onClick = onOpenHistory),
+                contentAlignment = Alignment.Center,
+            ) {
                 Icon(
                     imageVector = Icons.Outlined.History,
                     contentDescription = "观看历史",
@@ -140,7 +146,13 @@ internal fun HistoryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onClose) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .skinBounceClickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = "返回",
@@ -161,7 +173,13 @@ internal fun HistoryScreen(
                 )
             }
             if (history.isNotEmpty()) {
-                IconButton(onClick = onRequestClearAll) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .skinBounceClickable(onClick = onRequestClearAll),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "清空历史",
@@ -194,7 +212,7 @@ internal fun HistoryScreen(
                             .clip(RoundedCornerShape(10.dp))
                             .background(colors.bgCard)
                             .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp))
-                            .clickable { onOpenDetail(item) }
+                            .skinBounceClickable(isCard = true) { onOpenDetail(item) }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

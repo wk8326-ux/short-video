@@ -190,6 +190,7 @@ data class DualTrackUiState(
     val audioTracks: List<V1AudioTrack> = emptyList(),
     val subtitleTracks: List<V1SubtitleTrack> = emptyList(),
     val cloudMultiRangeEnabled: Boolean = false,
+    val motionSkinEnabled: Boolean = false,
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val randomPlayLoading: Boolean = false,
     val feed: TvBoxFeedUiState = TvBoxFeedUiState(),
@@ -223,6 +224,24 @@ internal fun resolvePreferredRouteId(
     }
     return (routes.firstOrNull { !it.isOpenCircuit } ?: routes.first()).routeId
 }
+
+internal fun buildPlaybackMediaKey(itemId: String, routeId: String, episode: Int): Long =
+    "$itemId:$routeId:$episode".hashCode().toLong()
+        .let { if (it == 0L) 1L else kotlin.math.abs(it) }
+
+internal fun shouldConsumePlaybackSnapshot(
+    playerOpen: Boolean,
+    expectedMediaKey: Long?,
+    snapshotMediaId: Long?,
+): Boolean = playerOpen && expectedMediaKey != null && snapshotMediaId == expectedMediaKey
+
+internal fun isPlaybackSessionValid(
+    expectedToken: Long,
+    currentToken: Long,
+    playerOpen: Boolean,
+    expectedItemId: String,
+    currentItemId: String?,
+): Boolean = expectedToken == currentToken && playerOpen && currentItemId == expectedItemId
 
 class DualTrackViewModel internal constructor(
     application: Application,
@@ -272,6 +291,7 @@ class DualTrackViewModel internal constructor(
             aspectMode = V1AspectMode.fromValue(preferences.dualTrackAspect),
             recentSearches = preferences.dualTrackRecentSearches(),
             cloudMultiRangeEnabled = preferences.dualTrackCloudMultiRange,
+            motionSkinEnabled = preferences.dualTrackMotionSkin,
         ),
     )
     val state: StateFlow<DualTrackUiState> = mutableState.asStateFlow()
@@ -287,12 +307,14 @@ class DualTrackViewModel internal constructor(
     private var prewarmStreamJob: Job? = null
     private var lastNextEpPrewarmKey: String? = null
     private var playJob: Job? = null
+    private var diagnoseJob: Job? = null
     private var fallbackUndoJob: Job? = null
     private var toastJob: Job? = null
     private var appUpdateJob: Job? = null
     private var appUpdateObserverJob: Job? = null
 
     private var playSessionToken = 0L
+    private var activePlaybackMediaKey: Long? = null
     private var activeAttemptedRoutes = linkedSetOf<String>()
     private var lastHandledPlaybackError: String? = null
     private var lastHistorySyncMs = 0L
@@ -328,6 +350,9 @@ class DualTrackViewModel internal constructor(
     }
 
     override fun onCleared() {
+        playJob?.cancel()
+        diagnoseJob?.cancel()
+        fallbackUndoJob?.cancel()
         feedJob?.cancel()
         feedLoadMoreJob?.cancel()
         liveJob?.cancel()
@@ -344,6 +369,21 @@ class DualTrackViewModel internal constructor(
         super.onCleared()
     }
 
+    private fun invalidateActivePlaybackSession(stopEngine: Boolean = false) {
+        playSessionToken += 1L
+        activePlaybackMediaKey = null
+        playJob?.cancel()
+        playJob = null
+        diagnoseJob?.cancel()
+        diagnoseJob = null
+        fallbackUndoJob?.cancel()
+        fallbackUndoJob = null
+        lastHandledPlaybackError = null
+        if (stopEngine) {
+            playback.stop()
+        }
+    }
+
     private fun ensureFeedPool(): FeedPlaybackPool {
         feedPoolInitialized = true
         return feedPool
@@ -356,7 +396,9 @@ class DualTrackViewModel internal constructor(
         viewModelScope.launch {
             playback.snapshot.collect { snap ->
                 val current = mutableState.value
-                if (!current.playerOpen) return@collect
+                if (!shouldConsumePlaybackSnapshot(current.playerOpen, activePlaybackMediaKey, snap.mediaId)) {
+                    return@collect
+                }
 
                 val tracks = playback.audioTracks()
                 val subTracks = playback.subtitleTracks()
@@ -481,6 +523,12 @@ class DualTrackViewModel internal constructor(
         preferences.dualTrackCloudMultiRange = enabled
         mutableState.update { it.copy(cloudMultiRangeEnabled = enabled) }
         showToast(if (enabled) "已开启网盘多线程分片（下次起播生效）" else "已切回原生 HTTP/2 单长流（下次起播生效）")
+    }
+
+    fun setMotionSkinEnabled(enabled: Boolean) {
+        preferences.dualTrackMotionSkin = enabled
+        mutableState.update { it.copy(motionSkinEnabled = enabled) }
+        showToast(if (enabled) "已开启丝滑动效皮肤" else "已切回默认皮肤")
     }
 
     private fun isFeedSource(
@@ -1161,11 +1209,11 @@ class DualTrackViewModel internal constructor(
     }
 
     private fun launchPreloadedRandom(pick: PreloadedRandomPick) {
+        invalidateActivePlaybackSession(stopEngine = false)
         lastRandomPickedId = pick.item.id
         preferences.saveDualTrackSelectedRoute(pick.detail.item.id, pick.routeId)
         activeAttemptedRoutes.clear()
         activeAttemptedRoutes.add(pick.routeId)
-        lastHandledPlaybackError = null
         pendingResumePositionMs = pick.startPositionMs.coerceAtLeast(0L)
 
         val resolvedRouteId = pick.playInfo.routeId.ifBlank { pick.routeId }
@@ -1174,8 +1222,7 @@ class DualTrackViewModel internal constructor(
             ?: (resolvedRouteId.startsWith("emby:") || resolvedRouteId.startsWith("alist:"))
         val useRedirectCache = isCloudTrack && !pick.playInfo.isHls
         val useCloudAcceleration = useRedirectCache && preferences.dualTrackCloudMultiRange
-        val mediaKey = "${pick.detail.item.id}:${pick.routeId}:${pick.episode}".hashCode().toLong()
-            .let { if (it == 0L) 1L else kotlin.math.abs(it) }
+        val mediaKey = buildPlaybackMediaKey(pick.detail.item.id, pick.routeId, pick.episode)
         val epLabel = if (pick.detail.item.episodesCount > 1) " 第${pick.episode}集" else ""
 
         mutableState.update {
@@ -1192,6 +1239,7 @@ class DualTrackViewModel internal constructor(
                 playInfo = pick.playInfo,
                 fatalErrorCode = "",
                 drawerMode = null,
+                fallbackNotice = null,
                 randomPlayLoading = false,
             )
         }
@@ -1199,6 +1247,7 @@ class DualTrackViewModel internal constructor(
         val randomEpName = selectedRoute?.episodes
             ?.firstOrNull { it.num == pick.episode }?.name
             ?: "第${pick.episode}集"
+        activePlaybackMediaKey = mediaKey
         val started = playback.playStream(
             mediaKey = mediaKey,
             title = "${pick.detail.item.title}$epLabel",
@@ -1223,6 +1272,7 @@ class DualTrackViewModel internal constructor(
             ),
         )
         if (!started) {
+            activePlaybackMediaKey = null
             triggerAutomaticFallback(errorReason = "RANDOM_PLAY_INIT_FAILED", failedRouteId = resolvedRouteId)
         }
         // Immediately preload the next random pick for zero-latency follow-up taps
@@ -1232,6 +1282,16 @@ class DualTrackViewModel internal constructor(
     fun openDetail(item: V1MediaItem, autoPlayRecord: V1WatchHistoryRecord? = null) {
         randomPlayJob?.cancel()
         detailJob?.cancel()
+        val prevState = mutableState.value
+        val switchingItem = prevState.detail?.item?.id != item.id
+        if (switchingItem) {
+            cancelPrewarm()
+            if (prevState.playerOpen) {
+                closePlayer()
+            } else {
+                invalidateActivePlaybackSession(stopEngine = false)
+            }
+        }
         mutableState.update {
             it.copy(
                 randomPlayLoading = false,
@@ -1541,11 +1601,11 @@ class DualTrackViewModel internal constructor(
             cancelPrewarm()
         }
         preferences.saveDualTrackSelectedRoute(detail.item.id, targetRouteId)
+        invalidateActivePlaybackSession(stopEngine = false)
         if (!isManualSwitch) {
             activeAttemptedRoutes.clear()
         }
         activeAttemptedRoutes.add(targetRouteId)
-        lastHandledPlaybackError = null
         pendingResumePositionMs = startPositionMs.coerceAtLeast(0L)
 
         mutableState.update {
@@ -1555,8 +1615,10 @@ class DualTrackViewModel internal constructor(
                 playerEpisode = episode.coerceAtLeast(1),
                 playerState = if (isManualSwitch) V1PlayerMachineState.SOURCE_SWITCHING else V1PlayerMachineState.PREPARING,
                 playerStatusText = if (isManualSwitch) "正在切换至新线路并保留进度..." else "正在本地直连解析播放地址...",
+                playInfo = null,
                 fatalErrorCode = "",
                 drawerMode = null,
+                fallbackNotice = null,
             )
         }
         loadPlayStream(
@@ -1576,12 +1638,24 @@ class DualTrackViewModel internal constructor(
         token: Long,
     ) {
         playJob?.cancel()
+        activePlaybackMediaKey = null
         playJob = viewModelScope.launch {
             val startedMs = android.os.SystemClock.elapsedRealtime()
             val targetKey = "${detail.item.id}|$routeId|$episode"
             try {
                 val prewarmed = if (prewarmKey == targetKey) prewarmDeferred else null
-                val info = (prewarmed?.let { runCatching { it.await() }.getOrNull() })
+                val prewarmedInfo = if (prewarmed != null) {
+                    try {
+                        prewarmed.await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val info = prewarmedInfo
                     ?: withContext(Dispatchers.IO) {
                         engine.playInfo(itemId = detail.item.id, routeId = routeId, episode = episode)
                     }
@@ -1596,15 +1670,18 @@ class DualTrackViewModel internal constructor(
                     "play_info_resolved",
                     "item=${detail.item.id} route=$resolvedRouteId costMs=$resolveCostMs prewarmed=${prewarmed != null} redirectCache=$useRedirectCache cloudAccel=$useCloudAcceleration hls=${info.isHls}",
                 )
-                if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
+                val stateSnapshot = mutableState.value
+                if (!isPlaybackSessionValid(token, playSessionToken, stateSnapshot.playerOpen, detail.item.id, stateSnapshot.detail?.item?.id)) {
+                    return@launch
+                }
 
-                val mediaKey = "${detail.item.id}:$routeId:$episode".hashCode().toLong()
-                    .let { if (it == 0L) 1L else kotlin.math.abs(it) }
+                val mediaKey = buildPlaybackMediaKey(detail.item.id, routeId, episode)
                 val epLabel = if (detail.item.episodesCount > 1) " 第${episode}集" else ""
                 val activeSourceId = selectedRoute?.sourceId ?: info.sourceId
                 val activeEpName = selectedRoute?.episodes
                     ?.firstOrNull { it.num == episode }?.name
                     ?: "第${episode}集"
+                activePlaybackMediaKey = mediaKey
                 val started = playback.playStream(
                     mediaKey = mediaKey,
                     title = "${detail.item.title}$epLabel",
@@ -1630,6 +1707,7 @@ class DualTrackViewModel internal constructor(
                     ),
                 )
                 if (!started) {
+                    activePlaybackMediaKey = null
                     throw IllegalStateException("Media3 初始化播放失败")
                 }
                 mutableState.update {
@@ -1641,7 +1719,11 @@ class DualTrackViewModel internal constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (token != playSessionToken || !mutableState.value.playerOpen) return@launch
+                val stateSnapshot = mutableState.value
+                if (!isPlaybackSessionValid(token, playSessionToken, stateSnapshot.playerOpen, detail.item.id, stateSnapshot.detail?.item?.id)) {
+                    return@launch
+                }
+                activePlaybackMediaKey = null
                 triggerAutomaticFallback(
                     errorReason = error.message ?: "PLAY_INFO_FAILED",
                     failedRouteId = routeId,
@@ -1719,7 +1801,10 @@ class DualTrackViewModel internal constructor(
     fun diagnoseAndRetry() {
         val stateNow = mutableState.value
         val detail = stateNow.detail ?: return
-        viewModelScope.launch {
+        val targetItemId = detail.item.id
+        invalidateActivePlaybackSession(stopEngine = false)
+        val token = playSessionToken
+        diagnoseJob = viewModelScope.launch {
             mutableState.update {
                 it.copy(
                     playerState = V1PlayerMachineState.PREPARING,
@@ -1728,9 +1813,17 @@ class DualTrackViewModel internal constructor(
                 )
             }
             runCatching { withContext(Dispatchers.IO) { engine.pingAllSources() } }
+            val currentAfterPing = mutableState.value
+            if (!isPlaybackSessionValid(token, playSessionToken, currentAfterPing.playerOpen, targetItemId, currentAfterPing.detail?.item?.id)) {
+                return@launch
+            }
             val refreshed = runCatching {
-                withContext(Dispatchers.IO) { engine.detail(detail.item.id, fallbackItem = detail.item) }
+                withContext(Dispatchers.IO) { engine.detail(targetItemId, fallbackItem = detail.item) }
             }.getOrDefault(detail)
+            val currentAfterDetail = mutableState.value
+            if (!isPlaybackSessionValid(token, playSessionToken, currentAfterDetail.playerOpen, targetItemId, currentAfterDetail.detail?.item?.id)) {
+                return@launch
+            }
             activeAttemptedRoutes.clear()
             val bestRouteId = resolvePreferredRouteId(refreshed.routes, stateNow.selectedRouteId)
             mutableState.update { it.copy(detail = refreshed, selectedRouteId = bestRouteId) }
@@ -1801,8 +1894,6 @@ class DualTrackViewModel internal constructor(
     fun closePlayer() {
         val closingState = mutableState.value
         val closingPosMs = playback.snapshot.value.positionMs.coerceAtLeast(0L)
-        playJob?.cancel()
-        fallbackUndoJob?.cancel()
         syncCurrentPlaybackHistory(force = true)
         if (closingState.playerOpen && !closingState.selectedRouteId.isNullOrBlank()) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -1817,10 +1908,12 @@ class DualTrackViewModel internal constructor(
                 }
             }
         }
-        playback.stop()
+        invalidateActivePlaybackSession(stopEngine = true)
+        activeAttemptedRoutes.clear()
         mutableState.update {
             it.copy(
                 playerOpen = false,
+                playInfo = null,
                 drawerMode = null,
                 fallbackNotice = null,
                 fatalErrorCode = "",
@@ -2654,12 +2747,16 @@ class DualTrackViewModel internal constructor(
         val f = mutableState.value.feed
         if (index !in f.items.indices) return
         val item = f.items[index]
-        // Stop long-form player if active so audio tracks never collide
-        playback.stop()
+        // Stop long-form player and invalidate any pending long-form resolve/retry jobs
+        invalidateActivePlaybackSession(stopEngine = true)
+        activeAttemptedRoutes.clear()
         val mediaKey = feedMediaKey(f.sourceId, item.id)
         mutableState.update {
             it.copy(
                 playerOpen = false,
+                playInfo = null,
+                fallbackNotice = null,
+                fatalErrorCode = "",
                 feed = it.feed.copy(
                     playerOpen = true,
                     activeIndex = index,
@@ -2991,8 +3088,16 @@ class DualTrackViewModel internal constructor(
         val rooms = mutableState.value.live.rooms
         if (rooms.isEmpty()) return
         val safeIdx = index.coerceIn(0, rooms.lastIndex)
+        if (mutableState.value.playerOpen) {
+            invalidateActivePlaybackSession(stopEngine = true)
+            activeAttemptedRoutes.clear()
+        }
         mutableState.update {
             it.copy(
+                playerOpen = false,
+                playInfo = null,
+                fallbackNotice = null,
+                fatalErrorCode = "",
                 live = it.live.copy(
                     playerOpen = true,
                     activeIndex = safeIdx,

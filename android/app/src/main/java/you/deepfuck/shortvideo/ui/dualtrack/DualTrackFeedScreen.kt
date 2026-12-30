@@ -129,8 +129,11 @@ internal fun DualTrackFeedBrowserScreen(
     onLoadMore: () -> Unit,
     onOpenItem: (Int) -> Unit,
     onPlayRandom: () -> Unit,
+    onOpenMotionSourcePanel: (() -> Unit)? = null,
+    onOpenMotionCategoryPanel: (() -> Unit)? = null,
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
     var channelMenuExpanded by remember { mutableStateOf(false) }
     var searchBarOpen by remember { mutableStateOf(false) }
     var searchDraft by remember(feed.searchQuery) { mutableStateOf(feed.searchQuery) }
@@ -184,6 +187,7 @@ internal fun DualTrackFeedBrowserScreen(
                 sources = sources,
                 selectedSourceId = selectedSource.id,
                 onSelectSource = onSelectSource,
+                onOpenMotionPanel = onOpenMotionSourcePanel,
                 modifier = Modifier.align(Alignment.CenterStart),
             )
 
@@ -196,11 +200,18 @@ internal fun DualTrackFeedBrowserScreen(
 
             Box(modifier = Modifier.align(Alignment.CenterEnd)) {
                 val categoryActive = feed.selectedCategoryId.isNotBlank()
+                val useMotionCategoryPanel = motionSkin.enabled && onOpenMotionCategoryPanel != null
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .clickable { channelMenuExpanded = true },
+                        .skinBounceClickable(haptic = useMotionCategoryPanel) {
+                            if (useMotionCategoryPanel) {
+                                onOpenMotionCategoryPanel?.invoke()
+                            } else {
+                                channelMenuExpanded = true
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -221,7 +232,7 @@ internal fun DualTrackFeedBrowserScreen(
                     }
                 }
 
-                DropdownMenu(
+                if (!useMotionCategoryPanel) DropdownMenu(
                     expanded = channelMenuExpanded,
                     onDismissRequest = { channelMenuExpanded = false },
                     modifier = Modifier

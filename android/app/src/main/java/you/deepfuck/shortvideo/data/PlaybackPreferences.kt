@@ -424,6 +424,10 @@ class PlaybackPreferences(context: Context) {
         get() = preferences.getBoolean(KEY_DUAL_TRACK_CLOUD_MULTI_RANGE, false)
         set(value) = preferences.edit().putBoolean(KEY_DUAL_TRACK_CLOUD_MULTI_RANGE, value).apply()
 
+    var dualTrackMotionSkin: Boolean
+        get() = preferences.getBoolean(KEY_DUAL_TRACK_MOTION_SKIN, false)
+        set(value) = preferences.edit().putBoolean(KEY_DUAL_TRACK_MOTION_SKIN, value).apply()
+
     fun readHomeSnapshot(sourceKey: String): String? =
         preferences.getString("$KEY_HOME_SNAPSHOT_PREFIX$sourceKey", null)?.takeIf { it.isNotBlank() }
 
@@ -489,6 +493,7 @@ class PlaybackPreferences(context: Context) {
         const val KEY_DUAL_TRACK_SEARCH_HISTORY = "dual_track_search_history"
         const val KEY_DUAL_TRACK_SELECTED_SOURCE_ID = "dual_track_selected_source_id"
         const val KEY_DUAL_TRACK_CLOUD_MULTI_RANGE = "dual_track_cloud_multi_range"
+        const val KEY_DUAL_TRACK_MOTION_SKIN = "dual_track_motion_skin"
         const val KEY_HOME_SNAPSHOT_PREFIX = "dual_track_home_snapshot_"
         const val FEED_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1_000
         const val FEED_CACHE_ITEM_LIMIT = 180

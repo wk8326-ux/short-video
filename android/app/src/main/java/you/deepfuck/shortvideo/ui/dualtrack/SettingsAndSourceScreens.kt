@@ -110,8 +110,11 @@ internal fun SettingsScreen(
     onOpenBackup: () -> Unit = {},
     cloudMultiRangeEnabled: Boolean = false,
     onToggleCloudMultiRange: (Boolean) -> Unit = {},
+    motionSkinEnabled: Boolean = false,
+    onToggleMotionSkin: (Boolean) -> Unit = {},
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
     var activeSettingsTab by remember { mutableStateOf(0) } // 0 = 片源管理, 1 = 通用设置
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -142,7 +145,11 @@ internal fun SettingsScreen(
             val segWidth = maxWidth / 2
             val sliderOffset by animateDpAsState(
                 targetValue = if (activeSettingsTab == 0) 0.dp else segWidth,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+                animationSpec = if (motionSkin.enabled) {
+                    spring(dampingRatio = motionSkin.bounceDampingRatio, stiffness = motionSkin.bounceStiffness)
+                } else {
+                    spring(dampingRatio = 0.72f, stiffness = 520f)
+                },
                 label = "settings_seg_slider",
             )
             Box(
@@ -367,6 +374,41 @@ internal fun SettingsScreen(
                                 color = colors.accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        HorizontalDivider(color = colors.borderSubtle)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "动效皮肤（丝滑模式）",
+                                    color = colors.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (motionSkinEnabled) {
+                                        "当前：原地虚化悬浮面板、微弹触感与丝滑转场（左右滑可快速切换片源与栏目）"
+                                    } else {
+                                        "当前：默认轻量模式（零额外动画层，随时可一键切换）"
+                                    },
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Switch(
+                                checked = motionSkinEnabled,
+                                onCheckedChange = onToggleMotionSkin,
                             )
                         }
                         HorizontalDivider(color = colors.borderSubtle)

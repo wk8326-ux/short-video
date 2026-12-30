@@ -1,18 +1,28 @@
 package you.deepfuck.shortvideo.ui.dualtrack
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,9 +33,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -54,6 +66,9 @@ import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,7 +79,6 @@ import you.deepfuck.shortvideo.data.TvBoxSubscription
 import you.deepfuck.shortvideo.data.V1MainTab
 import you.deepfuck.shortvideo.data.V1MediaSource
 import you.deepfuck.shortvideo.ui.AppUpdateDialog
-import you.deepfuck.shortvideo.ui.ShortVideoTheme
 
 @Composable
 internal fun DualTrackApp(
@@ -100,14 +114,26 @@ internal fun DualTrackApp(
         }
     }
 
-    DualTrackTheme(mode = state.theme) {
+    DualTrackTheme(mode = state.theme, motionSkinEnabled = state.motionSkinEnabled) {
         val colors = LocalDualTrackColors.current
+        val motionSkin = LocalMotionSkin.current
+        val overlayState = rememberMotionOverlayState()
+
+        LaunchedEffect(motionSkin.enabled, state.activeTab) {
+            if ((!motionSkin.enabled || state.activeTab != V1MainTab.CATALOG) && overlayState.isOpen) {
+                overlayState.close()
+            }
+        }
+
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = colors.bgBase,
             contentColor = colors.textPrimary,
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                BackHandler(enabled = motionSkin.enabled && overlayState.isOpen) {
+                    overlayState.close()
+                }
                 BackHandler(enabled = state.drawerMode != null) {
                     viewModel.openDrawer(null)
                 }
@@ -157,92 +183,200 @@ internal fun DualTrackApp(
                     viewModel.selectTab(V1MainTab.CATALOG)
                 }
 
+                // Unified right-panel categories for the active catalog mode (used in Motion Skin)
+                val overlayCategories = remember(
+                    activeCatalogSource?.layout,
+                    state.categoryItems,
+                    state.selectedCategory,
+                    state.selectedCategoryId,
+                    state.feed.categories,
+                    state.feed.selectedCategoryId,
+                    state.feed.searchQuery,
+                    state.live.categories,
+                    state.live.selectedCategoryId,
+                ) {
+                    when (activeCatalogSource?.layout) {
+                        "feed" -> {
+                            val isRandom = state.feed.selectedCategoryId.isBlank() && state.feed.searchQuery.isBlank()
+                            buildList {
+                                add(MotionOverlayCategoryItem(id = "__random__", name = "随机推荐", selected = isRandom))
+                                state.feed.categories.forEach { cat ->
+                                    add(
+                                        MotionOverlayCategoryItem(
+                                            id = cat.id,
+                                            name = cat.name,
+                                            selected = state.feed.selectedCategoryId == cat.id,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        "live" -> {
+                            if (state.live.categories.isEmpty()) {
+                                emptyList()
+                            } else {
+                                buildList {
+                                    add(
+                                        MotionOverlayCategoryItem(
+                                            id = "__all__",
+                                            name = "全部",
+                                            selected = state.live.selectedCategoryId.isBlank(),
+                                        ),
+                                    )
+                                    state.live.categories.forEach { cat ->
+                                        add(
+                                            MotionOverlayCategoryItem(
+                                                id = cat.id,
+                                                name = cat.name,
+                                                selected = state.live.selectedCategoryId == cat.id,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            val seenKeys = mutableSetOf<String>()
+                            state.categoryItems.mapNotNull { cat ->
+                                val trimmed = cat.name.trim()
+                                if (trimmed.isEmpty()) return@mapNotNull null
+                                val added = if (trimmed == "全部") seenKeys.add("全部") else seenKeys.add("${cat.id}:$trimmed")
+                                if (!added) return@mapNotNull null
+                                val active = (cat.name == "全部" && state.selectedCategory == "全部") ||
+                                    (cat.id == state.selectedCategoryId && cat.name == state.selectedCategory)
+                                MotionOverlayCategoryItem(id = cat.id, name = cat.name, selected = active)
+                            }
+                        }
+                    }
+                }
+
+                val allowOverlaySwipe = motionSkin.enabled &&
+                    state.activeTab == V1MainTab.CATALOG &&
+                    !fullPlayerVisible &&
+                    !feedPlayerVisible &&
+                    !livePlayerVisible &&
+                    !state.detailOpen &&
+                    !state.facetOpen &&
+                    !state.historyOpen
+
                 // Base 4-Tab Shell (Direct Entry, Pure Local Dual-Track)
-                // Both Movie Wall and Short-Video Waterfall Browser share this shell and bottom 4-Tab bar.
+                // In Motion Skin, home stays completely stationary in place while blurring smoothly behind overlay panels.
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .skinHomeOverlayBlur(progress = overlayState.absProgress, skin = motionSkin)
+                        .skinOverlaySwipeGesture(
+                            state = overlayState,
+                            enabled = allowOverlaySwipe,
+                            allowRightPanel = overlayCategories.isNotEmpty(),
+                        )
                         .statusBarsPadding(),
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        when (state.activeTab) {
+                    val density = LocalDensity.current
+                    val tabSlidePx = with(density) { 14.dp.roundToPx() }
+                    val renderTabContent: @Composable (V1MainTab) -> Unit = { targetTab ->
+                        when (targetTab) {
                             V1MainTab.CATALOG -> {
-                                if (activeCatalogSource?.layout == "feed") {
-                                    DualTrackFeedBrowserScreen(
-                                        sources = state.sources,
-                                        selectedSource = activeCatalogSource,
-                                        feed = state.feed,
-                                        imageLoader = viewModel.imageLoader,
-                                        resolveImageUrl = viewModel::resolveImageUrl,
-                                        onSelectSource = viewModel::selectCatalogSource,
-                                        onSelectCategory = viewModel::selectFeedCategory,
-                                        onSearch = viewModel::searchFeed,
-                                        onReloadFeed = {
-                                            viewModel.loadFeed(
-                                                sourceId = activeCatalogSource.id,
-                                                categoryId = state.feed.selectedCategoryId,
-                                                categoryName = state.feed.selectedCategoryName,
-                                                query = state.feed.searchQuery,
-                                            )
-                                        },
-                                        onLoadMore = viewModel::loadMoreFeed,
-                                        onOpenItem = viewModel::openFeedPlayerAt,
-                                        onPlayRandom = viewModel::playRandomFromCurrentFeed,
-                                    )
-                                } else if (activeCatalogSource?.layout == "live") {
-                                    DualTrackLiveBrowserScreen(
-                                        sources = state.sources,
-                                        selectedSource = activeCatalogSource,
-                                        live = state.live,
-                                        imageLoader = viewModel.imageLoader,
-                                        resolveImageUrl = viewModel::resolveImageUrl,
-                                        onSelectSource = viewModel::selectCatalogSource,
-                                        onSelectCategory = viewModel::selectLiveCategory,
-                                        onSearch = viewModel::searchLiveRooms,
-                                        onReload = {
-                                            viewModel.loadLiveRooms(
-                                                sourceId = activeCatalogSource.id,
-                                                categoryId = state.live.selectedCategoryId,
-                                                categoryName = state.live.selectedCategoryName,
-                                                query = state.live.searchQuery,
-                                            )
-                                        },
-                                        onLoadMore = viewModel::loadMoreLiveRooms,
-                                        onOpenRoom = viewModel::openLivePlayerAt,
-                                        onPlayRandom = viewModel::playRandomFromCurrentLive,
-                                    )
+                                val renderCatalogMode: @Composable (V1MediaSource?) -> Unit = { sourceForMode ->
+                                    if (sourceForMode?.layout == "feed") {
+                                        DualTrackFeedBrowserScreen(
+                                            sources = state.sources,
+                                            selectedSource = sourceForMode,
+                                            feed = state.feed,
+                                            imageLoader = viewModel.imageLoader,
+                                            resolveImageUrl = viewModel::resolveImageUrl,
+                                            onSelectSource = viewModel::selectCatalogSource,
+                                            onSelectCategory = viewModel::selectFeedCategory,
+                                            onSearch = viewModel::searchFeed,
+                                            onReloadFeed = {
+                                                viewModel.loadFeed(
+                                                    sourceId = sourceForMode.id,
+                                                    categoryId = state.feed.selectedCategoryId,
+                                                    categoryName = state.feed.selectedCategoryName,
+                                                    query = state.feed.searchQuery,
+                                                )
+                                            },
+                                            onLoadMore = viewModel::loadMoreFeed,
+                                            onOpenItem = viewModel::openFeedPlayerAt,
+                                            onPlayRandom = viewModel::playRandomFromCurrentFeed,
+                                            onOpenMotionSourcePanel = if (motionSkin.enabled) overlayState::openLeft else null,
+                                            onOpenMotionCategoryPanel = if (motionSkin.enabled) overlayState::openRight else null,
+                                        )
+                                    } else if (sourceForMode?.layout == "live") {
+                                        DualTrackLiveBrowserScreen(
+                                            sources = state.sources,
+                                            selectedSource = sourceForMode,
+                                            live = state.live,
+                                            imageLoader = viewModel.imageLoader,
+                                            resolveImageUrl = viewModel::resolveImageUrl,
+                                            onSelectSource = viewModel::selectCatalogSource,
+                                            onSelectCategory = viewModel::selectLiveCategory,
+                                            onSearch = viewModel::searchLiveRooms,
+                                            onReload = {
+                                                viewModel.loadLiveRooms(
+                                                    sourceId = sourceForMode.id,
+                                                    categoryId = state.live.selectedCategoryId,
+                                                    categoryName = state.live.selectedCategoryName,
+                                                    query = state.live.searchQuery,
+                                                )
+                                            },
+                                            onLoadMore = viewModel::loadMoreLiveRooms,
+                                            onOpenRoom = viewModel::openLivePlayerAt,
+                                            onPlayRandom = viewModel::playRandomFromCurrentLive,
+                                            onOpenMotionSourcePanel = if (motionSkin.enabled) overlayState::openLeft else null,
+                                            onOpenMotionCategoryPanel = if (motionSkin.enabled && overlayCategories.isNotEmpty()) overlayState::openRight else null,
+                                        )
+                                    } else {
+                                        CatalogScreen(
+                                            sources = state.sources,
+                                            selectedSourceId = state.selectedCatalogSourceId,
+                                            categoryItems = state.categoryItems,
+                                            selectedCategory = state.selectedCategory,
+                                            selectedCategoryId = state.selectedCategoryId,
+                                            folders = state.catalogFolders,
+                                            currentFolderPath = state.catalogFolderPath,
+                                            sortMode = state.sortMode,
+                                            qualityFilter = state.qualityFilter,
+                                            heroItems = state.heroItems,
+                                            items = state.catalogItems,
+                                            loading = state.catalogLoading,
+                                            loadingMore = state.catalogLoadingMore,
+                                            hasMore = state.catalogHasMore,
+                                            error = state.catalogError,
+                                            imageLoader = viewModel.imageLoader,
+                                            resolveImageUrl = viewModel::resolveImageUrl,
+                                            onSelectSource = viewModel::selectCatalogSource,
+                                            onSelectCategory = viewModel::selectCategory,
+                                            onOpenFolder = viewModel::openAlistFolder,
+                                            onNavigateUpFolder = viewModel::navigateUpAlistFolder,
+                                            onSelectSort = viewModel::selectSortMode,
+                                            onToggleQuality = viewModel::toggleQualityFilter,
+                                            onOpenHistory = viewModel::openHistory,
+                                            onRefresh = { viewModel.loadExplore(forceRefresh = true) },
+                                            onLoadMore = viewModel::loadMoreExplore,
+                                            onOpenDetail = { viewModel.openDetail(it) },
+                                            randomPlayLoading = state.randomPlayLoading,
+                                            onPlayRandom = viewModel::playRandomFromCurrentCatalog,
+                                            onOpenMotionSourcePanel = if (motionSkin.enabled) overlayState::openLeft else null,
+                                            onOpenMotionCategoryPanel = if (motionSkin.enabled) overlayState::openRight else null,
+                                        )
+                                    }
+                                }
+                                if (motionSkin.enabled) {
+                                    Crossfade(
+                                        targetState = activeCatalogSource?.id ?: "__all__",
+                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                        label = "motion_source_crossfade",
+                                    ) { sourceKey ->
+                                        val resolvedSource = if (sourceKey == "__all__") {
+                                            null
+                                        } else {
+                                            state.sources.firstOrNull { it.id == sourceKey }
+                                        }
+                                        renderCatalogMode(resolvedSource)
+                                    }
                                 } else {
-                                    CatalogScreen(
-                                        sources = state.sources,
-                                        selectedSourceId = state.selectedCatalogSourceId,
-                                        categoryItems = state.categoryItems,
-                                        selectedCategory = state.selectedCategory,
-                                        selectedCategoryId = state.selectedCategoryId,
-                                        folders = state.catalogFolders,
-                                        currentFolderPath = state.catalogFolderPath,
-                                        sortMode = state.sortMode,
-                                        qualityFilter = state.qualityFilter,
-                                        heroItems = state.heroItems,
-                                        items = state.catalogItems,
-                                        loading = state.catalogLoading,
-                                        loadingMore = state.catalogLoadingMore,
-                                        hasMore = state.catalogHasMore,
-                                        error = state.catalogError,
-                                        imageLoader = viewModel.imageLoader,
-                                        resolveImageUrl = viewModel::resolveImageUrl,
-                                        onSelectSource = viewModel::selectCatalogSource,
-                                        onSelectCategory = viewModel::selectCategory,
-                                        onOpenFolder = viewModel::openAlistFolder,
-                                        onNavigateUpFolder = viewModel::navigateUpAlistFolder,
-                                        onSelectSort = viewModel::selectSortMode,
-                                        onToggleQuality = viewModel::toggleQualityFilter,
-                                        onOpenHistory = viewModel::openHistory,
-                                        onRefresh = { viewModel.loadExplore(forceRefresh = true) },
-                                        onLoadMore = viewModel::loadMoreExplore,
-                                        onOpenDetail = { viewModel.openDetail(it) },
-                                        randomPlayLoading = state.randomPlayLoading,
-                                        onPlayRandom = viewModel::playRandomFromCurrentCatalog,
-                                    )
+                                    renderCatalogMode(activeCatalogSource)
                                 }
                             }
                             V1MainTab.FAVORITES -> FavoritesScreen(
@@ -297,54 +431,187 @@ internal fun DualTrackApp(
                                 },
                                 cloudMultiRangeEnabled = state.cloudMultiRangeEnabled,
                                 onToggleCloudMultiRange = viewModel::setCloudMultiRangeEnabled,
+                                motionSkinEnabled = state.motionSkinEnabled,
+                                onToggleMotionSkin = viewModel::setMotionSkinEnabled,
                             )
                         }
                     }
 
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (motionSkin.enabled) {
+                            AnimatedContent(
+                                targetState = state.activeTab,
+                                transitionSpec = {
+                                    val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                                    (slideInHorizontally(
+                                        animationSpec = tween(
+                                            durationMillis = motionSkin.tabSwitchDurationMs,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    ) { dir * tabSlidePx } + fadeIn(
+                                        animationSpec = tween(durationMillis = motionSkin.tabSwitchDurationMs),
+                                    )).togetherWith(
+                                        slideOutHorizontally(
+                                            animationSpec = tween(
+                                                durationMillis = motionSkin.collapseDurationMs,
+                                                easing = FastOutSlowInEasing,
+                                            ),
+                                        ) { -dir * tabSlidePx } + fadeOut(
+                                            animationSpec = tween(durationMillis = motionSkin.collapseDurationMs),
+                                        ),
+                                    )
+                                },
+                                label = "motion_main_tab_transition",
+                            ) { targetTab ->
+                                renderTabContent(targetTab)
+                            }
+                        } else {
+                            renderTabContent(state.activeTab)
+                        }
+                    }
+
                     HorizontalDivider(color = colors.borderSubtle)
-                    Row(
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(colors.bgGlass)
                             .navigationBarsPadding()
                             .height(58.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        V1MainTab.entries.forEach { tab ->
-                            val selected = tab == state.activeTab
-                            val icon = when (tab) {
-                                V1MainTab.CATALOG -> Icons.Outlined.Movie
-                                V1MainTab.FAVORITES -> Icons.Outlined.Bookmark
-                                V1MainTab.SEARCH -> Icons.Outlined.Search
-                                V1MainTab.SETTINGS -> Icons.Outlined.Settings
-                            }
-                            Column(
+                        if (motionSkin.enabled) {
+                            val tabCount = V1MainTab.entries.size
+                            val tabWidth = maxWidth / tabCount
+                            val indicatorWidth = 28.dp
+                            val activeIndex = V1MainTab.entries.indexOf(state.activeTab).coerceAtLeast(0)
+                            val indicatorOffset by animateDpAsState(
+                                targetValue = tabWidth * activeIndex + (tabWidth - indicatorWidth) / 2,
+                                animationSpec = spring(
+                                    dampingRatio = motionSkin.bounceDampingRatio,
+                                    stiffness = motionSkin.bounceStiffness,
+                                ),
+                                label = "bottom_tab_shared_slider",
+                            )
+                            Box(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .height(58.dp)
-                                    .clickable { viewModel.selectTab(tab) },
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = tab.label,
-                                    tint = if (selected) colors.accent else colors.textTertiary,
-                                    modifier = Modifier.size(21.dp),
-                                )
-                                Text(
-                                    text = tab.label,
-                                    color = if (selected) colors.accent else colors.textTertiary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                )
+                                    .align(Alignment.TopStart)
+                                    .offset(x = indicatorOffset)
+                                    .width(indicatorWidth)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
+                                    .background(colors.accent),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            V1MainTab.entries.forEach { tab ->
+                                val selected = tab == state.activeTab
+                                val icon = when (tab) {
+                                    V1MainTab.CATALOG -> Icons.Outlined.Movie
+                                    V1MainTab.FAVORITES -> Icons.Outlined.Bookmark
+                                    V1MainTab.SEARCH -> Icons.Outlined.Search
+                                    V1MainTab.SETTINGS -> Icons.Outlined.Settings
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(58.dp)
+                                        .skinBounceClickable(haptic = motionSkin.enabled) {
+                                            viewModel.selectTab(tab)
+                                        },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = tab.label,
+                                        tint = if (selected) colors.accent else colors.textTertiary,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                    Text(
+                                        text = tab.label,
+                                        color = if (selected) colors.accent else colors.textTertiary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
+                // Floating Frosted-Glass Overlay Panels (Left Sources / Right Categories) for Motion Skin
+                MotionSkinOverlayPanelsHost(
+                    state = overlayState,
+                    sources = state.sources,
+                    selectedSourceId = state.selectedCatalogSourceId,
+                    sourceTitle = activeCatalogSource?.name ?: "全部聚合",
+                    categories = overlayCategories,
+                    onSelectSource = viewModel::selectCatalogSource,
+                    onSelectCategory = { selected ->
+                        when (activeCatalogSource?.layout) {
+                            "feed" -> {
+                                if (selected.id == "__random__") {
+                                    viewModel.selectFeedCategory(null)
+                                } else {
+                                    state.feed.categories.firstOrNull { it.id == selected.id }
+                                        ?.let(viewModel::selectFeedCategory)
+                                }
+                            }
+                            "live" -> {
+                                if (selected.id == "__all__") {
+                                    viewModel.selectLiveCategory(null)
+                                } else {
+                                    state.live.categories.firstOrNull { it.id == selected.id }
+                                        ?.let(viewModel::selectLiveCategory)
+                                }
+                            }
+                            else -> {
+                                state.categoryItems.firstOrNull {
+                                    it.id == selected.id && it.name == selected.name
+                                }?.let(viewModel::selectCategory)
+                            }
+                        }
+                    },
+                )
+
                 // History Fullscreen Subview
-                if (state.historyOpen) {
+                if (motionSkin.enabled) {
+                    AnimatedVisibility(
+                        visible = state.historyOpen,
+                        enter = slideInHorizontally(
+                            animationSpec = tween(motionSkin.expandDurationMs, easing = FastOutSlowInEasing),
+                        ) { it / 5 } + fadeIn(tween(180)),
+                        exit = slideOutHorizontally(
+                            animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
+                        ) { it / 5 } + fadeOut(tween(130)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding(),
+                        ) {
+                            HistoryScreen(
+                                history = state.history,
+                                imageLoader = viewModel.imageLoader,
+                                resolveImageUrl = viewModel::resolveImageUrl,
+                                onClose = viewModel::closeHistory,
+                                onPlayRecord = { rec ->
+                                    viewModel.closeHistory()
+                                    viewModel.openDetail(rec.toMediaItem(), autoPlayRecord = rec)
+                                },
+                                onOpenDetail = { item ->
+                                    viewModel.closeHistory()
+                                    viewModel.openDetail(item)
+                                },
+                                onDeleteItem = viewModel::deleteHistoryItem,
+                                onRequestClearAll = { pendingClearHistory = true },
+                            )
+                        }
+                    }
+                } else if (state.historyOpen) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -370,11 +637,25 @@ internal fun DualTrackApp(
                     }
                 }
 
-                // Detail Fullscreen Subview (smooth right-push spring slide + fade)
+                // Detail Fullscreen Subview
                 AnimatedVisibility(
                     visible = state.detailOpen,
-                    enter = slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180)),
-                    exit = slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150)),
+                    enter = if (motionSkin.enabled) {
+                        scaleIn(
+                            initialScale = 0.94f,
+                            animationSpec = tween(motionSkin.expandDurationMs, easing = FastOutSlowInEasing),
+                        ) + fadeIn(tween(180))
+                    } else {
+                        slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180))
+                    },
+                    exit = if (motionSkin.enabled) {
+                        scaleOut(
+                            targetScale = 0.96f,
+                            animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
+                        ) + fadeOut(tween(130))
+                    } else {
+                        slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150))
+                    },
                 ) {
                     val activeRoute = state.detail?.routes?.firstOrNull { it.routeId == state.selectedRouteId }
                         ?: state.detail?.routes?.firstOrNull()
@@ -415,8 +696,8 @@ internal fun DualTrackApp(
                 // Related Media by Tag / Actor Subview (smooth right-push slide + fade)
                 AnimatedVisibility(
                     visible = state.facetOpen,
-                    enter = slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180)),
-                    exit = slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150)),
+                    enter = slideInHorizontally(animationSpec = tween(if (motionSkin.enabled) motionSkin.expandDurationMs else 220)) { it / 5 } + fadeIn(tween(180)),
+                    exit = slideOutHorizontally(animationSpec = tween(if (motionSkin.enabled) motionSkin.collapseDurationMs else 180)) { it / 5 } + fadeOut(tween(140)),
                 ) {
                     Box(
                         modifier = Modifier
@@ -433,7 +714,13 @@ internal fun DualTrackApp(
                                     .padding(horizontal = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                androidx.compose.material3.IconButton(onClick = viewModel::closeFacet) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .skinBounceClickable(onClick = viewModel::closeFacet),
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                                         contentDescription = "返回",
@@ -544,31 +831,112 @@ internal fun DualTrackApp(
                 }
 
                 // Native Media3 Video Player Subview
-                if (state.playerOpen && state.detail != null) {
+                if (state.playerOpen && state.detail != null && inAppMiniPlayer && !pipMode) {
                     LaunchedEffect(state.playerOpen) {
                         while (isActive) {
                             viewModel.playback.refreshPosition()
                             delay(350L)
                         }
                     }
-                    val detail = state.detail!!
-                    val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
-                        ?: detail.routes.firstOrNull()
-                    val isFav = detail.item.id in state.favoriteIds
-                    if (inAppMiniPlayer && !pipMode) {
-                        InAppFloatingMiniPlayer(
-                            player = viewModel.playback.player,
-                            snapshot = snapshot,
-                            playerState = state.playerState,
-                            aspectMode = state.aspectMode,
-                            onExpand = { inAppMiniPlayer = false },
-                            onTogglePlayback = viewModel.playback::togglePlayback,
-                            onClose = {
-                                inAppMiniPlayer = false
-                                viewModel.closePlayer()
-                            },
-                        )
-                    } else {
+                    InAppFloatingMiniPlayer(
+                        player = viewModel.playback.player,
+                        snapshot = snapshot,
+                        playerState = state.playerState,
+                        aspectMode = state.aspectMode,
+                        onExpand = { inAppMiniPlayer = false },
+                        onTogglePlayback = viewModel.playback::togglePlayback,
+                        onClose = {
+                            inAppMiniPlayer = false
+                            viewModel.closePlayer()
+                        },
+                    )
+                } else {
+                    val showFullPlayer = state.playerOpen && state.detail != null && (!inAppMiniPlayer || pipMode)
+                    if (motionSkin.enabled) {
+                        AnimatedVisibility(
+                            visible = showFullPlayer,
+                            enter = scaleIn(
+                                initialScale = 0.92f,
+                                transformOrigin = TransformOrigin(0.5f, 0.42f),
+                                animationSpec = tween(motionSkin.playerCurtainDurationMs, easing = FastOutSlowInEasing),
+                            ) + fadeIn(tween(180)),
+                            exit = scaleOut(
+                                targetScale = 0.93f,
+                                transformOrigin = TransformOrigin(0.5f, 0.42f),
+                                animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
+                            ) + fadeOut(tween(130)),
+                        ) {
+                            val detail = state.detail ?: return@AnimatedVisibility
+                            LaunchedEffect(showFullPlayer) {
+                                while (isActive) {
+                                    viewModel.playback.refreshPosition()
+                                    delay(350L)
+                                }
+                            }
+                            val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
+                                ?: detail.routes.firstOrNull()
+                            val isFav = detail.item.id in state.favoriteIds
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black),
+                            ) {
+                                DualTrackPlayerScreen(
+                                    detail = detail,
+                                    snapshot = snapshot,
+                                    player = viewModel.playback.player,
+                                    playerState = state.playerState,
+                                    statusText = state.playerStatusText,
+                                    fatalErrorCode = state.fatalErrorCode,
+                                    episode = state.playerEpisode,
+                                    activeRoute = activeRoute,
+                                    playInfo = state.playInfo,
+                                    hasSubtitles = state.subtitleTracks.isNotEmpty(),
+                                    isFavorite = isFav,
+                                    aspectMode = state.aspectMode,
+                                    fullscreen = fullscreen,
+                                    pipMode = pipMode,
+                                    fallbackNotice = state.fallbackNotice,
+                                    onClose = {
+                                        if (fullscreen) onFullscreenChanged(false)
+                                        inAppMiniPlayer = false
+                                        viewModel.closePlayer()
+                                    },
+                                    onTogglePlayback = viewModel.playback::togglePlayback,
+                                    onSeekTo = viewModel.playback::seekTo,
+                                    onSeekBy = viewModel.playback::seekBy,
+                                    onSetSpeed = viewModel.playback::setPlaybackSpeed,
+                                    onSetVolume = viewModel.playback::setVolume,
+                                    onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
+                                    onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
+                                    onCycleAspect = viewModel::cycleAspectMode,
+                                    onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
+                                    onRequestPip = {
+                                        if (fullscreen) onFullscreenChanged(false)
+                                        inAppMiniPlayer = true
+                                    },
+                                    onOpenDrawer = viewModel::openDrawer,
+                                    onUndoFallback = viewModel::undoFallback,
+                                    onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
+                                    onSearchOtherSources = {
+                                        if (fullscreen) onFullscreenChanged(false)
+                                        inAppMiniPlayer = false
+                                        viewModel.searchOtherSources(detail.item.title)
+                                    },
+                                )
+                            }
+                        }
+                    } else if (showFullPlayer) {
+                        val detail = state.detail!!
+                        LaunchedEffect(state.playerOpen) {
+                            while (isActive) {
+                                viewModel.playback.refreshPosition()
+                                delay(350L)
+                            }
+                        }
+                        val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
+                            ?: detail.routes.firstOrNull()
+                        val isFav = detail.item.id in state.favoriteIds
                         DualTrackPlayerScreen(
                             detail = detail,
                             snapshot = snapshot,
@@ -679,6 +1047,7 @@ internal fun DualTrackApp(
                 pendingDeleteSubscription?.let { target ->
                     AlertDialog(
                         onDismissRequest = { pendingDeleteSubscription = null },
+                        modifier = Modifier.skinDialogEnterMotion(),
                         containerColor = colors.bgCard,
                         title = {
                             Text(
@@ -759,35 +1128,69 @@ internal fun DualTrackApp(
                     onDismiss = { runtimeLogsDialogOpen = false },
                 )
 
-                // Native In-App Update Dialog (wrapped in ShortVideoTheme for consistent legacy dialog tokens)
-                ShortVideoTheme(skin = if (state.theme.apiValue == "light") "graphite-cyan" else "obsidian-coral") {
-                    AppUpdateDialog(
-                        state = state.appUpdate,
-                        onDismiss = viewModel::dismissAppUpdate,
-                        onCheck = viewModel::checkForAppUpdate,
-                        onDownload = onDownloadAppUpdate,
-                        onInstall = onInstallAppUpdate,
-                    )
-                }
+                // Native In-App Update Dialog (migrated directly onto DualTrackTheme & LocalMotionSkin)
+                AppUpdateDialog(
+                    state = state.appUpdate,
+                    onDismiss = viewModel::dismissAppUpdate,
+                    onCheck = viewModel::checkForAppUpdate,
+                    onDownload = onDownloadAppUpdate,
+                    onInstall = onInstallAppUpdate,
+                    useDualTrackTheme = true,
+                )
 
                 // Bottom Toast Pill
-                state.toastMessage?.let { msg ->
-                    Box(
+                if (motionSkin.enabled) {
+                    var cachedToast by remember { mutableStateOf("") }
+                    if (!state.toastMessage.isNullOrBlank()) {
+                        cachedToast = state.toastMessage.orEmpty()
+                    }
+                    AnimatedVisibility(
+                        visible = !state.toastMessage.isNullOrBlank(),
+                        enter = slideInVertically(
+                            animationSpec = tween(motionSkin.expandDurationMs, easing = FastOutSlowInEasing),
+                        ) { it / 2 } + fadeIn(tween(180)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
+                        ) { it / 3 } + fadeOut(tween(120)),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = 76.dp, start = 20.dp, end = 20.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.bgCard.copy(alpha = 0.95f))
-                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                            .padding(bottom = 76.dp, start = 20.dp, end = 20.dp),
                     ) {
-                        Text(
-                            text = msg,
-                            color = colors.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.bgCard.copy(alpha = 0.95f))
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = cachedToast,
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                } else {
+                    state.toastMessage?.let { msg ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = 76.dp, start = 20.dp, end = 20.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.bgCard.copy(alpha = 0.95f))
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = msg,
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
 
@@ -813,6 +1216,7 @@ private fun ConfirmActionDialog(
     val colors = LocalDualTrackColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.skinDialogEnterMotion(),
         containerColor = colors.bgCard,
         title = { Text(title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold) },
         text = { Text(message, color = colors.textSecondary, fontSize = 13.sp) },

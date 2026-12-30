@@ -136,8 +136,11 @@ internal fun CatalogScreen(
     onOpenDetail: (V1MediaItem) -> Unit,
     randomPlayLoading: Boolean = false,
     onPlayRandom: () -> Unit = {},
+    onOpenMotionSourcePanel: (() -> Unit)? = null,
+    onOpenMotionCategoryPanel: (() -> Unit)? = null,
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
     val enabledSources = remember(sources) { sources.filter { it.enabled } }
     val activeSource = remember(enabledSources, selectedSourceId) {
         selectedSourceId?.let { id -> enabledSources.firstOrNull { it.id == id } }
@@ -199,6 +202,7 @@ internal fun CatalogScreen(
                 sources = sources,
                 selectedSourceId = selectedSourceId,
                 onSelectSource = onSelectSource,
+                onOpenMotionPanel = onOpenMotionSourcePanel,
                 modifier = Modifier.align(Alignment.CenterStart),
             )
 
@@ -211,11 +215,18 @@ internal fun CatalogScreen(
 
             Box(modifier = Modifier.align(Alignment.CenterEnd)) {
                 val channelActive = selectedCategory != "全部" && selectedCategory.isNotBlank()
+                val useMotionCategoryPanel = motionSkin.enabled && onOpenMotionCategoryPanel != null
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .clickable { channelMenuExpanded = true },
+                        .skinBounceClickable(haptic = useMotionCategoryPanel) {
+                            if (useMotionCategoryPanel) {
+                                onOpenMotionCategoryPanel?.invoke()
+                            } else {
+                                channelMenuExpanded = true
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -236,43 +247,45 @@ internal fun CatalogScreen(
                     }
                 }
 
-                DropdownMenu(
-                    expanded = channelMenuExpanded,
-                    onDismissRequest = { channelMenuExpanded = false },
-                    modifier = Modifier
-                        .background(colors.bgCard)
-                        .heightIn(max = maxChannelMenuHeight),
-                ) {
-                    uniqueCategories.forEach { category ->
-                        val active = (category.name == "全部" && selectedCategory == "全部") ||
-                            (category.id == selectedCategoryId && category.name == selectedCategory)
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = category.name,
-                                    color = if (active) colors.accent else colors.textPrimary,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            trailingIcon = if (active) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(16.dp),
+                if (!useMotionCategoryPanel) {
+                    DropdownMenu(
+                        expanded = channelMenuExpanded,
+                        onDismissRequest = { channelMenuExpanded = false },
+                        modifier = Modifier
+                            .background(colors.bgCard)
+                            .heightIn(max = maxChannelMenuHeight),
+                    ) {
+                        uniqueCategories.forEach { category ->
+                            val active = (category.name == "全部" && selectedCategory == "全部") ||
+                                (category.id == selectedCategoryId && category.name == selectedCategory)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = category.name,
+                                        color = if (active) colors.accent else colors.textPrimary,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                }
-                            } else {
-                                null
-                            },
-                            onClick = {
-                                channelMenuExpanded = false
-                                onSelectCategory(category)
-                            },
-                        )
+                                },
+                                trailingIcon = if (active) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    channelMenuExpanded = false
+                                    onSelectCategory(category)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -330,73 +343,136 @@ internal fun CatalogScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp),
-                    ) {
-                        LazyRow(
-                            state = categoryRowState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(end = 32.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    if (motionSkin.enabled && onOpenMotionCategoryPanel != null) {
+                        Row(
+                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            items(
-                                uniqueCategories,
-                                key = { "${it.id}:${it.name}" },
-                            ) { category ->
-                                val active = (category.name == "全部" && selectedCategory == "全部") ||
-                                    (category.id == selectedCategoryId && category.name == selectedCategory)
-                                Column(
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.bgCard)
+                                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                    .skinBounceClickable(haptic = true) { onOpenMotionSourcePanel?.invoke() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable { onSelectCategory(category) }
-                                        .padding(horizontal = 2.dp, vertical = 4.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
-                                    Text(
-                                        text = category.name,
-                                        color = if (active) colors.textPrimary else colors.textSecondary,
-                                        fontSize = 14.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accent),
+                                )
+                                Text(
+                                    text = activeSource?.name ?: "全部聚合",
+                                    color = colors.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selectedCategory != "全部") colors.accentSoft else colors.bgPanel)
+                                    .border(
+                                        1.dp,
+                                        if (selectedCategory != "全部") colors.accentBorder else colors.borderSubtle,
+                                        RoundedCornerShape(999.dp),
                                     )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(16.dp)
-                                            .height(2.5.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(if (active) colors.accent else Color.Transparent),
-                                    )
-                                }
+                                    .skinBounceClickable(haptic = true) { onOpenMotionCategoryPanel.invoke() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = selectedCategory.ifBlank { "全部" },
+                                    color = if (selectedCategory != "全部") colors.accent else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = "切换栏目",
+                                    tint = if (selectedCategory != "全部") colors.accent else colors.textTertiary,
+                                    modifier = Modifier.size(14.dp),
+                                )
                             }
                         }
-                        // Smooth feathered fade edge leading into Filter button
+                    } else {
                         Box(
                             modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .width(34.dp)
-                                .fillMaxHeight()
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(
-                                            Color.Transparent,
-                                            colors.bgBase.copy(alpha = 0.72f),
-                                            colors.bgBase,
+                                .weight(1f)
+                                .height(34.dp),
+                        ) {
+                            LazyRow(
+                                state = categoryRowState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(end = 32.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                items(
+                                    uniqueCategories,
+                                    key = { "${it.id}:${it.name}" },
+                                ) { category ->
+                                    val active = (category.name == "全部" && selectedCategory == "全部") ||
+                                        (category.id == selectedCategoryId && category.name == selectedCategory)
+                                    Column(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { onSelectCategory(category) }
+                                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Text(
+                                            text = category.name,
+                                            color = if (active) colors.textPrimary else colors.textSecondary,
+                                            fontSize = 14.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .width(16.dp)
+                                                .height(2.5.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(if (active) colors.accent else Color.Transparent),
+                                        )
+                                    }
+                                }
+                            }
+                            // Smooth feathered fade edge leading into Filter button
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .width(34.dp)
+                                    .fillMaxHeight()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(
+                                                Color.Transparent,
+                                                colors.bgBase.copy(alpha = 0.72f),
+                                                colors.bgBase,
+                                            ),
                                         ),
                                     ),
-                                ),
-                        )
+                            )
+                        }
                     }
 
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { filterSheetOpen = true }
+                            .skinBounceClickable { filterSheetOpen = true }
                             .padding(horizontal = 6.dp, vertical = 6.dp),
                     ) {
                         Row(
@@ -601,6 +677,8 @@ internal fun CatalogScreen(
             onDismissRequest = { filterSheetOpen = false },
             sheetState = sheetState,
             containerColor = colors.bgCard,
+            scrimColor = skinSheetScrimColor(),
+            shape = skinModalSheetShape(),
         ) {
             Column(
                 modifier = Modifier
@@ -720,8 +798,11 @@ internal fun SourceSwitcherButtonAndMenu(
     selectedSourceId: String?,
     onSelectSource: (String?) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenMotionPanel: (() -> Unit)? = null,
 ) {
     val colors = LocalDualTrackColors.current
+    val motionSkin = LocalMotionSkin.current
+    val useMotionPanel = motionSkin.enabled && onOpenMotionPanel != null
     val scope = rememberCoroutineScope()
     val enabledSources = remember(sources) { sources.filter { it.enabled } }
     val wallSources = remember(enabledSources) { enabledSources.filter { it.layout != "feed" && it.layout != "live" } }
@@ -753,7 +834,13 @@ internal fun SourceSwitcherButtonAndMenu(
             modifier = Modifier
                 .size(36.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .bounceClickable(pressedScale = 0.90f, haptic = true) { menuExpanded = true },
+                .bounceClickable(pressedScale = 0.90f, haptic = true) {
+                    if (useMotionPanel) {
+                        onOpenMotionPanel?.invoke()
+                    } else {
+                        menuExpanded = true
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
             BrandEDotLogo(
@@ -763,7 +850,7 @@ internal fun SourceSwitcherButtonAndMenu(
             )
         }
 
-        DropdownMenu(
+        if (!useMotionPanel) DropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
             modifier = Modifier

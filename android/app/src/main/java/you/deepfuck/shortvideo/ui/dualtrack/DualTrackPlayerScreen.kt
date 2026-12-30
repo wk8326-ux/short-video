@@ -947,6 +947,8 @@ internal fun ContextDrawerSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = colors.bgCard,
+        scrimColor = skinSheetScrimColor(),
+        shape = skinModalSheetShape(),
     ) {
         Column(
             modifier = Modifier

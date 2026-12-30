@@ -127,6 +127,8 @@ internal fun DualTrackLiveBrowserScreen(
     onLoadMore: () -> Unit,
     onOpenRoom: (Int) -> Unit,
     onPlayRandom: () -> Unit,
+    onOpenMotionSourcePanel: (() -> Unit)? = null,
+    onOpenMotionCategoryPanel: (() -> Unit)? = null,
 ) {
     val colors = LocalDualTrackColors.current
     var searchBarOpen by remember { mutableStateOf(false) }
@@ -170,6 +172,7 @@ internal fun DualTrackLiveBrowserScreen(
                 sources = sources,
                 selectedSourceId = selectedSource.id,
                 onSelectSource = onSelectSource,
+                onOpenMotionPanel = onOpenMotionSourcePanel,
                 modifier = Modifier.align(Alignment.CenterStart),
             )
 
@@ -1062,6 +1065,8 @@ internal fun DualTrackLivePlayerScreen(
                 sheetState = sheetState,
                 containerColor = colors.bgCard,
                 contentColor = colors.textPrimary,
+                scrimColor = skinSheetScrimColor(),
+                shape = skinModalSheetShape(),
             ) {
                 Column(
                     modifier = Modifier
