@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -608,12 +609,14 @@ internal fun CatalogScreen(
                     )
                 }
             } else if (items.isNotEmpty()) {
-                items(items.distinctBy { it.id }, key = { it.id }) { item ->
+                val waterfallKey = "${activeSource?.id}:$selectedCategory:$sortMode:$qualityFilter"
+                itemsIndexed(items.distinctBy { it.id }, key = { _, it -> it.id }) { index, item ->
                     PosterCard(
                         item = item,
                         imageLoader = imageLoader,
                         resolveImageUrl = resolveImageUrl,
                         onClick = { onOpenDetail(item) },
+                        modifier = Modifier.skinWaterfallStagger(index = index, resetKey = waterfallKey),
                     )
                 }
 
@@ -672,13 +675,9 @@ internal fun CatalogScreen(
     }
 
     if (filterSheetOpen) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        SkinDampedBottomSheet(
             onDismissRequest = { filterSheetOpen = false },
-            sheetState = sheetState,
-            containerColor = colors.bgCard,
-            scrimColor = skinSheetScrimColor(),
-            shape = skinModalSheetShape(),
+            allowHalfAnchor = true,
         ) {
             Column(
                 modifier = Modifier

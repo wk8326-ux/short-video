@@ -58,6 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import java.util.Locale
@@ -865,13 +867,21 @@ private fun ProgressivePlayButton(
         label = "detail_play_prewarm_progress",
     )
 
+    val motionSkin = LocalMotionSkin.current
+    val coordinator = LocalMotionTransitionCoordinator.current
     val baseBg = if (colors.isDark) Color(0xFF474E5D) else Color(0xFF94A3B8)
+    val playShape = if (motionSkin.enabled) RoundedCornerShape(999.dp) else RoundedCornerShape(8.dp)
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .onGloballyPositioned { coords ->
+                if (motionSkin.enabled) {
+                    coordinator.playCapsuleBounds = coords.boundsInRoot()
+                }
+            }
+            .clip(playShape)
             .background(if (enabled) baseBg else baseBg.copy(alpha = 0.5f))
-            .clickable(enabled = enabled, onClick = onClick),
+            .skinBounceClickable(enabled = enabled, haptic = true, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (enabled && animatedProgress > 0.005f) {

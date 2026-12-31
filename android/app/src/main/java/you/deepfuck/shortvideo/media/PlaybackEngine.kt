@@ -728,20 +728,24 @@ class PlaybackEngine(context: Context, private val api: MediaApi) {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    val entry = currentEntry
+                    if (entry == null) {
+                        logs.info("player_error_ignored_after_stop", "code=${error.errorCodeName}")
+                        return
+                    }
                     logs.error(
                         "player_error",
-                        "media=${currentEntry?.id} code=${error.errorCodeName}",
+                        "media=${entry.id} code=${error.errorCodeName}",
                         error,
                     )
                     if (!retryWithFreshRedirect(error)) {
-                        val entry = currentEntry
                         errorReporter.reportPlayerError(
                             stage = "player_error",
                             telemetry = currentTelemetry,
-                            fallbackTitle = entry?.title,
-                            fallbackVodId = entry?.id?.toString(),
-                            playUrl = entry?.playUrl,
-                            format = entry?.format,
+                            fallbackTitle = entry.title,
+                            fallbackVodId = entry.id.toString(),
+                            playUrl = entry.playUrl,
+                            format = entry.format,
                             positionMs = player.currentPosition.coerceAtLeast(0L),
                             durationMs = player.duration,
                             error = error,

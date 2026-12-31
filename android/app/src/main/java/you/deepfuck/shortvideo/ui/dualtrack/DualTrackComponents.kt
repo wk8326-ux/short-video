@@ -42,10 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -169,15 +172,24 @@ internal fun PosterCard(
 ) {
     val colors = LocalDualTrackColors.current
     val motionSkin = LocalMotionSkin.current
+    val coordinator = LocalMotionTransitionCoordinator.current
+    var cardBounds by remember { mutableStateOf<Rect?>(null) }
+    val handleClick = {
+        if (motionSkin.enabled && cardBounds != null) {
+            coordinator.detailOriginBounds = cardBounds
+        }
+        onClick()
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .onGloballyPositioned { coords -> cardBounds = coords.boundsInRoot() }
             .clip(RoundedCornerShape(8.dp))
             .then(
                 if (motionSkin.enabled) {
-                    Modifier.skinBounceClickable(isCard = true, onClick = onClick)
+                    Modifier.skinBounceClickable(isCard = true, onClick = handleClick)
                 } else {
-                    Modifier.bounceClickable(pressedScale = 0.96f, onClick = onClick)
+                    Modifier.bounceClickable(pressedScale = 0.96f, onClick = handleClick)
                 },
             ),
     ) {

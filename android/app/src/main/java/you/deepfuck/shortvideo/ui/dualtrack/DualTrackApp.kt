@@ -4,8 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -55,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,11 +71,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import you.deepfuck.shortvideo.DualTrackViewModel
 import you.deepfuck.shortvideo.data.TvBoxSubscription
@@ -108,13 +115,11 @@ internal fun DualTrackApp(
             inAppMiniPlayer = false
         }
     }
-    LaunchedEffect(state.playInfo?.mediaUrl, state.playerEpisode) {
-        if (state.playerOpen && !pipMode) {
-            inAppMiniPlayer = false
-        }
-    }
+
+    val transitionCoordinator = remember { MotionTransitionCoordinator() }
 
     DualTrackTheme(mode = state.theme, motionSkinEnabled = state.motionSkinEnabled) {
+        CompositionLocalProvider(LocalMotionTransitionCoordinator provides transitionCoordinator) {
         val colors = LocalDualTrackColors.current
         val motionSkin = LocalMotionSkin.current
         val overlayState = rememberMotionOverlayState()
@@ -130,7 +135,14 @@ internal fun DualTrackApp(
             color = colors.bgBase,
             contentColor = colors.textPrimary,
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val rootWidthPx = with(LocalDensity.current) { maxWidth.toPx().coerceAtLeast(1f) }
+                val rootHeightPx = with(LocalDensity.current) { maxHeight.toPx().coerceAtLeast(1f) }
+                val detailRecess by animateFloatAsState(
+                    targetValue = if (motionSkin.enabled && state.detailOpen) 1f else 0f,
+                    animationSpec = tween(durationMillis = 390, easing = DualTrackMotion.FluidMorphEasing),
+                    label = "detail_bg_recess",
+                )
                 BackHandler(enabled = motionSkin.enabled && overlayState.isOpen) {
                     overlayState.close()
                 }
@@ -260,10 +272,22 @@ internal fun DualTrackApp(
                     !state.historyOpen
 
                 // Base 4-Tab Shell (Direct Entry, Pure Local Dual-Track)
-                // In Motion Skin, home stays completely stationary in place while blurring smoothly behind overlay panels.
+                // Scales smoothly into background recession during Card-to-Detail shared expansion.
+                val shellCornerDp = (22f * detailRecess).dp
+                val shellScale = 1f - 0.065f * detailRecess
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer {
+                            if (detailRecess > 0.002f) {
+                                scaleX = shellScale
+                                scaleY = shellScale
+                                alpha = 1f - 0.22f * detailRecess
+                            }
+                        }
+                        .then(
+                            if (detailRecess > 0.002f) Modifier.clip(RoundedCornerShape(shellCornerDp)) else Modifier,
+                        )
                         .skinHomeOverlayBlur(progress = overlayState.absProgress, skin = motionSkin)
                         .skinOverlaySwipeGesture(
                             state = overlayState,
@@ -637,22 +661,38 @@ internal fun DualTrackApp(
                     }
                 }
 
-                // Detail Fullscreen Subview
+                // Detail Fullscreen Subview (Seamless Card-to-Detail Shared-Element Expansion)
+                val originBounds = transitionCoordinator.detailOriginBounds
+                val detailPivot = if (originBounds != null) {
+                    TransformOrigin(
+                        pivotFractionX = ((originBounds.left + originBounds.width * 0.5f) / rootWidthPx).coerceIn(0.08f, 0.92f),
+                        pivotFractionY = ((originBounds.top + originBounds.height * 0.5f) / rootHeightPx).coerceIn(0.08f, 0.92f),
+                    )
+                } else {
+                    TransformOrigin.Center
+                }
+                val detailStartScale = if (originBounds != null) {
+                    (originBounds.width / rootWidthPx).coerceIn(0.28f, 0.72f)
+                } else {
+                    0.86f
+                }
                 AnimatedVisibility(
                     visible = state.detailOpen,
                     enter = if (motionSkin.enabled) {
                         scaleIn(
-                            initialScale = 0.94f,
-                            animationSpec = tween(motionSkin.expandDurationMs, easing = FastOutSlowInEasing),
-                        ) + fadeIn(tween(180))
+                            initialScale = detailStartScale,
+                            transformOrigin = detailPivot,
+                            animationSpec = tween(durationMillis = 390, easing = DualTrackMotion.FluidMorphEasing),
+                        ) + fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing))
                     } else {
                         slideInHorizontally(animationSpec = tween(220)) { it / 5 } + fadeIn(tween(180))
                     },
                     exit = if (motionSkin.enabled) {
                         scaleOut(
-                            targetScale = 0.96f,
-                            animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
-                        ) + fadeOut(tween(130))
+                            targetScale = detailStartScale,
+                            transformOrigin = detailPivot,
+                            animationSpec = tween(durationMillis = 320, easing = DualTrackMotion.FluidMorphEasing),
+                        ) + fadeOut(tween(durationMillis = 210, easing = FastOutSlowInEasing))
                     } else {
                         slideOutHorizontally(animationSpec = tween(180)) { it / 5 } + fadeOut(tween(150))
                     },
@@ -831,7 +871,9 @@ internal fun DualTrackApp(
                 }
 
                 // Native Media3 Video Player Subview
-                if (state.playerOpen && state.detail != null && inAppMiniPlayer && !pipMode) {
+                // Mini floating player stays alive across Detail navigation and switches videos in-place when active.
+                val activePlayerDetail = state.playingDetail ?: state.detail
+                if (state.playerOpen && activePlayerDetail != null && inAppMiniPlayer && !pipMode) {
                     LaunchedEffect(state.playerOpen) {
                         while (isActive) {
                             viewModel.playback.refreshPosition()
@@ -851,23 +893,29 @@ internal fun DualTrackApp(
                         },
                     )
                 } else {
-                    val showFullPlayer = state.playerOpen && state.detail != null && (!inAppMiniPlayer || pipMode)
+                    val showFullPlayer = state.playerOpen && activePlayerDetail != null && (!inAppMiniPlayer || pipMode)
                     if (motionSkin.enabled) {
-                        AnimatedVisibility(
-                            visible = showFullPlayer,
-                            enter = scaleIn(
-                                initialScale = 0.92f,
-                                transformOrigin = TransformOrigin(0.5f, 0.42f),
-                                animationSpec = tween(motionSkin.playerCurtainDurationMs, easing = FastOutSlowInEasing),
-                            ) + fadeIn(tween(180)),
-                            exit = scaleOut(
-                                targetScale = 0.93f,
-                                transformOrigin = TransformOrigin(0.5f, 0.42f),
-                                animationSpec = tween(motionSkin.collapseDurationMs, easing = FastOutSlowInEasing),
-                            ) + fadeOut(tween(130)),
-                        ) {
-                            val detail = state.detail ?: return@AnimatedVisibility
+                        val capsuleMorph = remember { Animatable(0f) }
+                        var lastRenderedDetail by remember { mutableStateOf(activePlayerDetail) }
+                        if (activePlayerDetail != null) { lastRenderedDetail = activePlayerDetail }
+                        LaunchedEffect(showFullPlayer) {
+                            if (showFullPlayer) {
+                                capsuleMorph.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = tween(durationMillis = 440, easing = DualTrackMotion.FluidMorphEasing),
+                                )
+                            } else {
+                                capsuleMorph.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = tween(durationMillis = 360, easing = DualTrackMotion.FluidMorphEasing),
+                                )
+                            }
+                        }
+                        val p = capsuleMorph.value
+                        if ((showFullPlayer || p > 0.005f) && lastRenderedDetail != null) {
+                            val detail = lastRenderedDetail!!
                             LaunchedEffect(showFullPlayer) {
+                                if (!showFullPlayer) return@LaunchedEffect
                                 while (isActive) {
                                     viewModel.playback.refreshPosition()
                                     delay(350L)
@@ -876,58 +924,84 @@ internal fun DualTrackApp(
                             val activeRoute = detail.routes.firstOrNull { it.routeId == state.selectedRouteId }
                                 ?: detail.routes.firstOrNull()
                             val isFav = detail.item.id in state.favoriteIds
+                            val density = LocalDensity.current
+                            val capsule = transitionCoordinator.playCapsuleBounds
+                            val startLeft = capsule?.left ?: (rootWidthPx * 0.08f)
+                            val startTop = capsule?.top ?: (rootHeightPx * 0.44f)
+                            val startW = capsule?.width ?: (rootWidthPx * 0.68f)
+                            val startH = capsule?.height ?: with(density) { 44.dp.toPx() }
+                            val curLeft = startLeft * (1f - p)
+                            val curTop = startTop * (1f - p)
+                            val curW = startW + (rootWidthPx - startW) * p
+                            val curH = startH + (rootHeightPx - startH) * p
+                            val startRadiusDp = with(density) { (startH * 0.5f).toDp() }
+                            val curRadiusDp = startRadiusDp * (1f - p)
+                            val veilColor = lerp(colors.accent, Color(0xFF07080B), (p * 1.45f).coerceIn(0f, 1f))
+                            val contentAlpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
+
                             Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black),
+                                    .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
+                                    .size(
+                                        width = with(density) { curW.toDp() },
+                                        height = with(density) { curH.toDp() },
+                                    )
+                                    .clip(RoundedCornerShape(curRadiusDp))
+                                    .background(veilColor),
                             ) {
-                                DualTrackPlayerScreen(
-                                    detail = detail,
-                                    snapshot = snapshot,
-                                    player = viewModel.playback.player,
-                                    playerState = state.playerState,
-                                    statusText = state.playerStatusText,
-                                    fatalErrorCode = state.fatalErrorCode,
-                                    episode = state.playerEpisode,
-                                    activeRoute = activeRoute,
-                                    playInfo = state.playInfo,
-                                    hasSubtitles = state.subtitleTracks.isNotEmpty(),
-                                    isFavorite = isFav,
-                                    aspectMode = state.aspectMode,
-                                    fullscreen = fullscreen,
-                                    pipMode = pipMode,
-                                    fallbackNotice = state.fallbackNotice,
-                                    onClose = {
-                                        if (fullscreen) onFullscreenChanged(false)
-                                        inAppMiniPlayer = false
-                                        viewModel.closePlayer()
-                                    },
-                                    onTogglePlayback = viewModel.playback::togglePlayback,
-                                    onSeekTo = viewModel.playback::seekTo,
-                                    onSeekBy = viewModel.playback::seekBy,
-                                    onSetSpeed = viewModel.playback::setPlaybackSpeed,
-                                    onSetVolume = viewModel.playback::setVolume,
-                                    onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
-                                    onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
-                                    onCycleAspect = viewModel::cycleAspectMode,
-                                    onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
-                                    onRequestPip = {
-                                        if (fullscreen) onFullscreenChanged(false)
-                                        inAppMiniPlayer = true
-                                    },
-                                    onOpenDrawer = viewModel::openDrawer,
-                                    onUndoFallback = viewModel::undoFallback,
-                                    onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
-                                    onSearchOtherSources = {
-                                        if (fullscreen) onFullscreenChanged(false)
-                                        inAppMiniPlayer = false
-                                        viewModel.searchOtherSources(detail.item.title)
-                                    },
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer { alpha = contentAlpha },
+                                ) {
+                                    DualTrackPlayerScreen(
+                                        detail = detail,
+                                        snapshot = snapshot,
+                                        player = viewModel.playback.player,
+                                        playerState = state.playerState,
+                                        statusText = state.playerStatusText,
+                                        fatalErrorCode = state.fatalErrorCode,
+                                        episode = state.playerEpisode,
+                                        activeRoute = activeRoute,
+                                        playInfo = state.playInfo,
+                                        hasSubtitles = state.subtitleTracks.isNotEmpty(),
+                                        isFavorite = isFav,
+                                        aspectMode = state.aspectMode,
+                                        fullscreen = fullscreen,
+                                        pipMode = pipMode,
+                                        fallbackNotice = state.fallbackNotice,
+                                        onClose = {
+                                            if (fullscreen) onFullscreenChanged(false)
+                                            inAppMiniPlayer = false
+                                            viewModel.closePlayer()
+                                        },
+                                        onTogglePlayback = viewModel.playback::togglePlayback,
+                                        onSeekTo = viewModel.playback::seekTo,
+                                        onSeekBy = viewModel.playback::seekBy,
+                                        onSetSpeed = viewModel.playback::setPlaybackSpeed,
+                                        onSetVolume = viewModel.playback::setVolume,
+                                        onNextEpisode = { viewModel.switchEpisode(state.playerEpisode + 1) },
+                                        onToggleFavorite = { viewModel.toggleFavorite(detail.item) },
+                                        onCycleAspect = viewModel::cycleAspectMode,
+                                        onToggleFullscreen = { onFullscreenChanged(!fullscreen) },
+                                        onRequestPip = {
+                                            if (fullscreen) onFullscreenChanged(false)
+                                            inAppMiniPlayer = true
+                                        },
+                                        onOpenDrawer = viewModel::openDrawer,
+                                        onUndoFallback = viewModel::undoFallback,
+                                        onDiagnoseAndRetry = viewModel::diagnoseAndRetry,
+                                        onSearchOtherSources = {
+                                            if (fullscreen) onFullscreenChanged(false)
+                                            inAppMiniPlayer = false
+                                            viewModel.searchOtherSources(detail.item.title)
+                                        },
+                                    )
+                                }
                             }
                         }
                     } else if (showFullPlayer) {
-                        val detail = state.detail!!
+                        val detail = activePlayerDetail!!
                         LaunchedEffect(state.playerOpen) {
                             while (isActive) {
                                 viewModel.playback.refreshPosition()
@@ -1201,6 +1275,7 @@ internal fun DualTrackApp(
                     )
                 }
             }
+        }
         }
     }
 }

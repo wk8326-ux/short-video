@@ -547,12 +547,19 @@ internal fun DualTrackFeedBrowserScreen(
                             items = feed.items,
                             key = { _, item -> item.id },
                         ) { index, item ->
-                            FeedWaterfallCard(
-                                item = item,
-                                imageLoader = imageLoader,
-                                resolveImageUrl = resolveImageUrl,
-                                onClick = { onOpenItem(index) },
-                            )
+                            Box(
+                                modifier = Modifier.skinWaterfallStagger(
+                                    index = index,
+                                    resetKey = "${selectedSource?.id}:${feed.selectedCategoryId}:${feed.searchQuery}",
+                                ),
+                            ) {
+                                FeedWaterfallCard(
+                                    item = item,
+                                    imageLoader = imageLoader,
+                                    resolveImageUrl = resolveImageUrl,
+                                    onClick = { onOpenItem(index) },
+                                )
+                            }
                         }
 
                         item(span = StaggeredGridItemSpan.FullLine) {

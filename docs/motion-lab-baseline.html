@@ -1,0 +1,2924 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-motion="on" data-preset="experimental">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>short-video · 原项目真实控件动效框架 v3</title>
+<style>
+  /* ================= DESIGN TOKENS (DualTrackTheme.kt Authentic) ================= */
+  :root {
+    --bg-canvas: #0D0E12;
+    --bg-workbench: #131419;
+    --bg-workbench-card: #1A1B22;
+    --border-workbench: #262832;
+
+    /* DualTrack Dark (极夜深色) */
+    --bg-base: #090A0B;
+    --bg-card: #16161A;
+    --bg-panel: #222228;
+    --bg-glass: rgba(22, 22, 26, 0.92);
+    --border-subtle: #2A2A34;
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text-primary: #F3F4F6;
+    --text-secondary: #9CA3AF;
+    --text-tertiary: #6B7280;
+    --accent: #E11D48;
+    --accent-hover: #BE123C;
+    --accent-soft: rgba(225, 29, 72, 0.14);
+    --accent-border: rgba(225, 29, 72, 0.42);
+    --ok: #10B981;
+    --warn: #F59E0B;
+    --danger: #EF4444;
+    --scrim: rgba(4, 5, 8, 0.62);
+    --shadow-elev: 0 18px 44px rgba(0, 0, 0, 0.56);
+
+    /* Motion Tokens */
+    --speed: 1;
+    --dur-enter: calc(300ms * var(--speed));
+    --dur-exit: calc(200ms * var(--speed));
+    --dur-micro: calc(170ms * var(--speed));
+    --dur-hero: calc(390ms * var(--speed));
+    --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-in: cubic-bezier(0.4, 0, 1, 1);
+    --press-scale: 0.95;
+  }
+
+  [data-theme="light"] {
+    --bg-canvas: #E9EAEF;
+    --bg-workbench: #F4F5F8;
+    --bg-workbench-card: #FFFFFF;
+    --border-workbench: #DCDEE6;
+
+    /* DualTrack Light (纸墨浅色) */
+    --bg-base: #F6F6F4;
+    --bg-card: #FFFFFF;
+    --bg-panel: #EEEEEC;
+    --bg-glass: rgba(246, 246, 244, 0.94);
+    --border-subtle: #E2E3E8;
+    --border-strong: rgba(20, 22, 26, 0.14);
+    --text-primary: #14161A;
+    --text-secondary: #525866;
+    --text-tertiary: #7C8496;
+    --accent: #E11D48;
+    --accent-hover: #BE123C;
+    --accent-soft: rgba(225, 29, 72, 0.10);
+    --accent-border: rgba(225, 29, 72, 0.35);
+    --ok: #059669;
+    --warn: #B45309;
+    --danger: #DC2626;
+    --scrim: rgba(15, 17, 22, 0.42);
+    --shadow-elev: 0 16px 38px rgba(15, 18, 28, 0.18);
+  }
+
+  [data-motion="off"] {
+    --dur-enter: 0ms;
+    --dur-exit: 0ms;
+    --dur-micro: 0ms;
+    --dur-hero: 0ms;
+    --press-scale: 1;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+  }
+
+  .tabular { font-variant-numeric: tabular-nums; }
+
+  /* ================= WORKBENCH LAYOUT ================= */
+  .studio {
+    display: grid;
+    grid-template-columns: minmax(410px, 460px) 1fr;
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+  }
+  @media (max-width: 960px) {
+    html, body { overflow: auto; }
+    .studio { grid-template-columns: 1fr; height: auto; overflow: visible; }
+  }
+
+  .stage-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background:
+      radial-gradient(circle at 28% 18%, rgba(225, 29, 72, 0.07), transparent 46%),
+      var(--bg-canvas);
+    border-right: 1px solid var(--border-workbench);
+  }
+
+  .stage-caption {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .stage-caption .dot-live {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* Phone Hardware Frame */
+  .phone-bezel {
+    width: 378px;
+    height: 760px;
+    max-height: calc(100vh - 66px);
+    background: #141519;
+    border-radius: 42px;
+    padding: 10px;
+    box-shadow: 0 28px 68px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+    display: flex;
+  }
+
+  .phone-screen {
+    position: relative;
+    flex: 1;
+    border-radius: 33px;
+    overflow: hidden;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    isolation: isolate;
+    perspective: 960px;
+  }
+
+  .status-bar {
+    height: 32px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    z-index: 40;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+  .status-notch {
+    width: 82px;
+    height: 18px;
+    background: #000;
+    border-radius: 10px;
+    position: absolute;
+    left: 50%;
+    top: 7px;
+    transform: translateX(-50%);
+  }
+
+  /* ================= 3D RECESSABLE MAIN SHELL ================= */
+  .app-viewport {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transform-origin: center center;
+    transition:
+      transform var(--dur-enter) var(--ease-out),
+      border-radius var(--dur-enter) var(--ease-out),
+      filter var(--dur-enter) var(--ease-out);
+    will-change: transform, filter;
+  }
+
+  .phone-screen.drawer-left-open .app-viewport {
+    transform: translateX(26px) scale(0.91) rotateY(-5.5deg);
+    border-radius: 22px;
+    filter: blur(6px) brightness(0.7);
+    pointer-events: none;
+  }
+  .phone-screen.drawer-right-open .app-viewport {
+    transform: translateX(-26px) scale(0.91) rotateY(5.5deg);
+    border-radius: 22px;
+    filter: blur(6px) brightness(0.7);
+    pointer-events: none;
+  }
+  .phone-screen.sheet-open .app-viewport {
+    transform: scale(0.955);
+    border-radius: 18px;
+    filter: brightness(0.78);
+  }
+
+  /* ================= LOCKSTEP ZERO-GHOST TAB STAGE ================= */
+  .tab-stage {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    background: var(--bg-base);
+  }
+
+  .tab-page {
+    position: absolute;
+    inset: 0;
+    background: var(--bg-base);
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+    display: none;
+    will-change: transform;
+  }
+  .tab-page::-webkit-scrollbar { display: none; }
+  .tab-page.active { display: block; z-index: 2; }
+  .tab-page.leaving { display: block; z-index: 1; pointer-events: none; }
+
+  /* ================= UNIVERSAL MICRO FEEDBACK ================= */
+  .pressable {
+    cursor: pointer;
+    transition: transform var(--dur-micro) var(--ease-spring), background var(--dur-micro), border-color var(--dur-micro), color var(--dur-micro);
+  }
+  .pressable:active { transform: scale(var(--press-scale)); }
+
+  .nudge-left { animation: nudgeL calc(250ms * var(--speed)) var(--ease-spring); }
+  .nudge-right { animation: nudgeR calc(250ms * var(--speed)) var(--ease-spring); }
+  .nudge-pop { animation: nudgeP calc(260ms * var(--speed)) var(--ease-spring); }
+  @keyframes nudgeL { 0%{transform:translateX(0)} 40%{transform:translateX(-3.5px)} 100%{transform:translateX(0)} }
+  @keyframes nudgeR { 0%{transform:translateX(0)} 40%{transform:translateX(3.5px)} 100%{transform:translateX(0)} }
+  @keyframes nudgeP { 0%{transform:scale(1)} 45%{transform:scale(1.08)} 100%{transform:scale(1)} }
+
+  /* ================= AUTHENTIC CATALOG TOP HEADER (CatalogScreen.kt L195) ================= */
+  .catalog-header {
+    height: 50px;
+    padding: 0 14px;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    background: var(--bg-base);
+  }
+
+  .btn-e-dot {
+    justify-self: start;
+    height: 34px;
+    padding: 0 8px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 20px;
+    font-weight: 900;
+    letter-spacing: -0.04em;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+  }
+  .btn-e-dot .dot { color: var(--accent); margin-left: 1px; }
+  .btn-e-dot.spin-once { animation: spin360 calc(460ms * var(--speed)) var(--ease-spring); }
+  @keyframes spin360 {
+    0% { transform: rotate(0deg) scale(1); }
+    45% { transform: rotate(200deg) scale(0.86); }
+    100% { transform: rotate(360deg) scale(1); }
+  }
+
+  .btn-fuck {
+    justify-self: center;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+  }
+  .btn-fuck .mosaic {
+    display: inline-block;
+    width: 16px;
+    height: 11px;
+    border-radius: 2px;
+    background: repeating-linear-gradient(90deg, var(--accent) 0 3px, var(--border-strong) 3px 5px);
+  }
+
+  .btn-gridview {
+    justify-self: end;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    cursor: pointer;
+  }
+  .btn-gridview.active { color: var(--accent); }
+  .btn-gridview .active-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    display: none;
+  }
+  .btn-gridview.active .active-dot { display: block; }
+
+  /* ================= HERO CAROUSEL & DE-BOXED FILTER BAR ================= */
+  .hero-banner {
+    margin: 2px 14px 10px;
+    height: 150px;
+    border-radius: 12px;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 12px 14px;
+  }
+  .hero-bg {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 82% 24%, rgba(225, 29, 72, 0.46), transparent 52%),
+      radial-gradient(circle at 18% 20%, rgba(56, 189, 248, 0.25), transparent 48%),
+      linear-gradient(135deg, #1E1728 0%, #11131A 56%, #231119 100%);
+  }
+  .hero-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to top, rgba(9, 10, 11, 0.90) 0%, rgba(9, 10, 11, 0.2) 60%, transparent 100%);
+  }
+  .hero-content { position: relative; z-index: 2; }
+  .hero-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--accent);
+    color: #fff;
+    margin-bottom: 5px;
+  }
+  .hero-title { font-size: 16px; font-weight: 800; color: #F9FAFB; margin: 0 0 2px; }
+  .hero-sub { font-size: 11px; color: rgba(243, 244, 246, 0.78); }
+
+  .catalog-subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 14px 10px;
+  }
+  .subbar-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .flat-pill {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .flat-pill.soft-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .flat-pill .accent-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .btn-tune-filter {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+    cursor: pointer;
+  }
+  .btn-tune-filter.active { color: var(--accent); }
+  .btn-tune-filter .f-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    position: absolute;
+    top: 3px;
+    right: 2px;
+    display: none;
+  }
+  .btn-tune-filter.active .f-dot { display: block; }
+
+  /* ================= POSTER GRID ================= */
+  .poster-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    padding: 0 14px 20px;
+  }
+
+  .poster-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    cursor: pointer;
+    transition: transform var(--dur-micro) var(--ease-spring);
+  }
+  .poster-card:active { transform: scale(var(--press-scale)); }
+  .poster-card.hero-hidden .poster-art { opacity: 0; }
+
+  .poster-art {
+    position: relative;
+    aspect-ratio: 2 / 2.85;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+  }
+  .poster-grad { position: absolute; inset: 0; }
+  .poster-monogram {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    text-align: center;
+    color: rgba(255, 255, 255, 0.94);
+  }
+  .poster-monogram .big-kanji {
+    font-size: 21px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    text-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
+  }
+  .poster-monogram .en-sub {
+    font-size: 8.5px;
+    letter-spacing: 0.16em;
+    opacity: 0.72;
+    margin-top: 3px;
+    text-transform: uppercase;
+  }
+  .poster-badge {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(9, 10, 11, 0.74);
+    color: #F9FAFB;
+  }
+  .poster-score {
+    position: absolute;
+    bottom: 5px;
+    left: 6px;
+    font-size: 10px;
+    font-weight: 800;
+    color: #FBBF24;
+  }
+  .poster-name {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .stagger-in {
+    animation: staggerUp calc(280ms * var(--speed)) var(--ease-out) both;
+  }
+  @keyframes staggerUp {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ================= CLEAN DE-BOXED DOCKED BOTTOM NAV ================= */
+  .bottom-nav {
+    position: relative;
+    height: 58px;
+    width: 100%;
+    flex-shrink: 0;
+    background: var(--bg-glass);
+    backdrop-filter: blur(18px);
+    border-top: 1px solid var(--border-subtle);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    align-items: center;
+    z-index: 30;
+  }
+
+  .nav-top-rail {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 3px;
+    width: 30px;
+    border-radius: 0 0 4px 4px;
+    background: var(--accent);
+    box-shadow: 0 2px 10px rgba(225, 29, 72, 0.5);
+    pointer-events: none;
+    will-change: transform, width;
+  }
+
+  .nav-item {
+    position: relative;
+    height: 58px;
+    border: none;
+    background: transparent;
+    color: var(--text-tertiary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+    transition: color var(--dur-micro);
+  }
+  .nav-item.active { color: var(--accent); }
+
+  .nav-icon-wrap {
+    position: relative;
+    width: 22px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform var(--dur-micro) var(--ease-spring);
+  }
+  .nav-item:active .nav-icon-wrap { transform: scale(0.86); }
+  .nav-label { font-size: 11px; font-weight: 500; }
+  .nav-item.active .nav-label { font-weight: 700; }
+
+  .nav-anim-movie { animation: animMovie calc(380ms * var(--speed)) var(--ease-spring); }
+  .nav-anim-bookmark { animation: animBookmark calc(380ms * var(--speed)) var(--ease-spring); }
+  .nav-anim-search { animation: animSearch calc(360ms * var(--speed)) var(--ease-spring); }
+  .nav-anim-settings { animation: animSettings calc(440ms * var(--speed)) var(--ease-out); }
+
+  @keyframes animMovie {
+    0% { transform: translateY(0) rotate(0deg) scale(1); }
+    35% { transform: translateY(-3px) rotate(-8deg) scale(1.08); }
+    72% { transform: translateY(0.5px) rotate(2deg) scale(1.02); }
+    100% { transform: translateY(0) rotate(0deg) scale(1); }
+  }
+  @keyframes animBookmark {
+    0% { transform: translateY(0) scaleY(1); }
+    32% { transform: translateY(-3px) scaleY(1.14) scaleX(0.94); }
+    68% { transform: translateY(1.5px) scaleY(0.94) scaleX(1.04); }
+    100% { transform: translateY(0) scaleY(1); }
+  }
+  @keyframes animSearch {
+    0% { transform: scale(1) rotate(0deg); }
+    40% { transform: scale(1.14) translate(-1px, -1.5px) rotate(-6deg); }
+    100% { transform: scale(1) rotate(0deg); }
+  }
+  @keyframes animSettings {
+    0% { transform: rotate(0deg) scale(1); }
+    50% { transform: rotate(52deg) scale(1.07); }
+    100% { transform: rotate(45deg) scale(1); }
+  }
+
+  .update-dot {
+    position: absolute;
+    top: 0;
+    right: -2px;
+    width: 7.5px;
+    height: 7.5px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 1.5px solid var(--bg-base);
+    animation: dotPulse 2s infinite;
+    transition: transform var(--dur-micro) var(--ease-spring), opacity var(--dur-micro);
+  }
+  .update-dot.cleared { transform: scale(0); opacity: 0; animation: none; }
+  @keyframes dotPulse {
+    0% { box-shadow: 0 0 0 0 rgba(225, 29, 72, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(225, 29, 72, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(225, 29, 72, 0); }
+  }
+
+  /* ================= 3D GLASS OVERLAY DRAWERS ================= */
+  .drawer-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 44;
+    transition: opacity var(--dur-enter) var(--ease-out);
+  }
+  .phone-screen.drawer-left-open .drawer-scrim,
+  .phone-screen.drawer-right-open .drawer-scrim {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .glass-drawer {
+    position: absolute;
+    top: 10px;
+    bottom: 10px;
+    z-index: 46;
+    background: var(--bg-glass);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    box-shadow: var(--shadow-elev);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: transform var(--dur-enter) var(--ease-spring), opacity var(--dur-enter) var(--ease-out);
+  }
+  .glass-drawer.left {
+    left: 10px;
+    width: 74%;
+    transform: translateX(-112%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .phone-screen.drawer-left-open .glass-drawer.left {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .glass-drawer.right {
+    right: 10px;
+    width: 60%;
+    transform: translateX(112%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .phone-screen.drawer-right-open .glass-drawer.right {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .drawer-head {
+    padding: 15px 14px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .drawer-title { font-size: 14px; font-weight: 800; }
+  .drawer-sub { font-size: 10.5px; color: var(--text-tertiary); margin-top: 2px; }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .drawer-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 11px;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    opacity: 0;
+    transform: translateX(-12px);
+    transition:
+      transform var(--dur-enter) var(--ease-spring),
+      opacity var(--dur-enter) var(--ease-out),
+      background var(--dur-micro);
+  }
+  .glass-drawer.right .drawer-item { transform: translateX(12px); }
+  .phone-screen.drawer-left-open .glass-drawer.left .drawer-item,
+  .phone-screen.drawer-right-open .glass-drawer.right .drawer-item {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  .drawer-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .drawer-item-title { font-size: 13px; font-weight: 600; }
+  .drawer-item-meta { font-size: 10.5px; color: var(--text-tertiary); margin-top: 1px; }
+
+  /* ================= SHARED ELEMENT HERO FLYER ================= */
+  .shared-hero-flyer {
+    position: absolute;
+    z-index: 68;
+    overflow: hidden;
+    pointer-events: none;
+    display: none;
+    will-change: left, top, width, height, border-radius, opacity;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
+  }
+  .shared-hero-flyer .poster-grad { position: absolute; inset: 0; }
+  .shared-hero-flyer .poster-monogram {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.94);
+    text-align: center;
+  }
+  .shared-hero-flyer .big-kanji { font-size: 28px; font-weight: 900; letter-spacing: 0.1em; }
+  .shared-hero-flyer .en-sub { font-size: 9.5px; letter-spacing: 0.18em; opacity: 0.78; margin-top: 3px; text-transform: uppercase; }
+
+  /* ================= AUTHENTIC DETAIL SCREEN ================= */
+  .detail-view {
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    background: var(--bg-base);
+    display: none;
+    flex-direction: column;
+  }
+  .detail-view.open { display: flex; }
+
+  .sub-topbar {
+    height: 50px;
+    padding: 0 6px;
+    margin-top: 32px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .plain-icon-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .sub-topbar-title {
+    font-size: 16px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+  }
+
+  .detail-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0 14px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    scrollbar-width: none;
+  }
+  .detail-scroll::-webkit-scrollbar { display: none; }
+
+  .detail-hero-card {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+  .detail-hero-card.flying-hidden { opacity: 0; }
+  .detail-hero-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, transparent 35%, rgba(0, 0, 0, 0.62) 100%);
+  }
+
+  .detail-reveal {
+    opacity: 0;
+    transform: translateY(14px);
+    transition: opacity var(--dur-enter) var(--ease-out), transform var(--dur-enter) var(--ease-out);
+  }
+  .detail-view.settled .detail-reveal { opacity: 1; transform: translateY(0); }
+
+  .detail-title { font-size: 20px; font-weight: 700; margin: 0; }
+  .detail-en { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+  .detail-rating-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 4px;
+  }
+  .spec-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .spec-tag {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    border: 0.5px solid var(--accent-border);
+    color: var(--accent);
+  }
+  .genre-tag {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+  }
+
+  .detail-action-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .btn-play-main {
+    flex: 1;
+    height: 42px;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+  }
+  .btn-square-action {
+    width: 42px;
+    height: 42px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    cursor: pointer;
+  }
+  .btn-square-action.faved {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .health-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .spark-dot {
+    position: absolute;
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: var(--accent);
+    pointer-events: none;
+  }
+
+  .synopsis-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 11px 12px;
+    cursor: pointer;
+  }
+  .synopsis-text {
+    font-size: 12px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    max-height: 36px;
+    transition: max-height var(--dur-enter) var(--ease-out);
+  }
+  .synopsis-card.expanded .synopsis-text { max-height: 150px; }
+
+  .ep-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+  }
+  .ep-btn {
+    height: 36px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .ep-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .eq-bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 10px; }
+  .eq-bars i { display: block; width: 2px; background: var(--accent); border-radius: 1px; animation: eqB 0.7s infinite alternate; }
+  .eq-bars i:nth-child(2) { animation-delay: 0.2s; }
+  .eq-bars i:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes eqB { from { height: 3px; } to { height: 10px; } }
+
+  /* ================= AUTHENTIC PLAYER SCREEN ================= */
+  .player-view {
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    background: #000;
+    color: #F3F4F6;
+    display: none;
+    flex-direction: column;
+  }
+  .player-view.open { display: flex; }
+
+  .player-stage {
+    position: relative;
+    margin-top: 32px;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .player-stage.flying-hidden { opacity: 0; }
+  .player-visual {
+    position: absolute;
+    inset: 0;
+    animation: cinemaDrift 9s ease-in-out infinite alternate;
+  }
+  .player-visual.paused { animation-play-state: paused; filter: brightness(0.76); }
+  @keyframes cinemaDrift { 0% { transform: scale(1); } 100% { transform: scale(1.07); } }
+
+  .player-osd {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 8px 8px 10px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.72) 0%, transparent 32%, transparent 62%, rgba(0,0,0,0.78) 100%);
+    transition: opacity var(--dur-enter) var(--ease-out);
+  }
+  .player-stage.osd-hidden .player-osd { opacity: 0; pointer-events: none; }
+
+  .player-osd-top {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .player-osd-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .player-osd-btn.faved { color: #60A5FA; }
+
+  .player-center-vector {
+    width: 52px;
+    height: 52px;
+    border: none;
+    background: transparent;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: auto;
+    cursor: pointer;
+    filter: drop-shadow(0 2px 10px rgba(0,0,0,0.7));
+  }
+
+  .player-progress-bar {
+    height: 3.5px;
+    border-radius: 3px;
+    background: rgba(255,255,255,0.24);
+    overflow: hidden;
+    margin: 6px 4px 4px;
+  }
+  .player-progress-fill { height: 100%; width: 34%; background: var(--accent); transition: width 0.35s linear; }
+  .player-osd-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+    font-size: 10.5px;
+    color: rgba(255,255,255,0.88);
+  }
+
+  .player-below {
+    flex: 1;
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    opacity: 0;
+    transform: translateY(12px);
+    transition: opacity var(--dur-enter) var(--ease-out), transform var(--dur-enter) var(--ease-out);
+  }
+  .player-view.settled .player-below { opacity: 1; transform: translateY(0); }
+
+  /* ================= THUMB-FRIENDLY MINI FLOATING PLAYER ================= */
+  .mini-player {
+    position: absolute;
+    width: 224px;
+    border-radius: 16px;
+    background: rgba(15, 16, 21, 0.95);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.62);
+    overflow: hidden;
+    z-index: 55;
+    display: none;
+    touch-action: none;
+    will-change: left, top, transform, opacity;
+  }
+  .mini-player.active { display: block; }
+  .mini-player.snapping {
+    transition: left calc(320ms * var(--speed)) var(--ease-spring), top calc(320ms * var(--speed)) var(--ease-spring);
+  }
+  .mini-video-area { position: relative; width: 100%; height: 118px; cursor: grab; overflow: hidden; }
+  .mini-video-area:active { cursor: grabbing; }
+  .mini-drag-handle {
+    position: absolute; top: 6px; left: 50%; transform: translateX(-50%);
+    width: 28px; height: 3px; border-radius: 3px; background: rgba(255,255,255,0.45); z-index: 3;
+  }
+  .mini-title-chip {
+    position: absolute; left: 8px; bottom: 7px; right: 8px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10.5px; font-weight: 700; color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,0.85); z-index: 3;
+  }
+  .mini-progress-seam { height: 2.5px; background: rgba(255,255,255,0.14); }
+  .mini-progress-seam > i { display: block; height: 100%; width: 42%; background: var(--accent); }
+  .mini-dock {
+    height: 40px; display: grid; grid-template-columns: repeat(4, 1fr);
+    align-items: center; padding: 0 4px; background: rgba(18, 19, 25, 0.96);
+  }
+  .mini-dock-btn {
+    height: 34px; border: none; background: transparent; color: #F3F4F6;
+    border-radius: 10px; display: flex; align-items: center; justify-content: center; cursor: pointer;
+    transition: background var(--dur-micro), transform var(--dur-micro) var(--ease-spring);
+  }
+  .mini-dock-btn:hover { background: rgba(255,255,255,0.08); }
+  .mini-dock-btn:active { transform: scale(0.88); }
+
+  /* ================= FAVORITES, SEARCH, SETTINGS, HISTORY ================= */
+  .tab-header {
+    height: 50px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .tab-header h2 { margin: 0; font-size: 18px; font-weight: 700; }
+
+  .search-pill-input {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 44px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    transition: border-color var(--dur-micro);
+  }
+  .search-pill-input:focus-within { border-color: var(--accent); }
+  .search-pill-input input {
+    flex: 1; border: none; outline: none; background: transparent;
+    color: var(--text-primary); font-size: 13px;
+  }
+  .flat-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .source-filter-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .source-filter-pill.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .seg-track {
+    position: relative;
+    margin: 2px 14px 10px;
+    height: 40px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-panel);
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .seg-slider {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    left: 4px;
+    width: calc(50% - 4px);
+    border-radius: 7px;
+    background: var(--bg-card);
+    transition: transform var(--dur-enter) var(--ease-spring);
+    pointer-events: none;
+  }
+  .seg-track.right-active .seg-slider { transform: translateX(100%); }
+  .seg-tab-btn {
+    position: relative;
+    z-index: 1;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .seg-tab-btn.active { color: var(--text-primary); font-weight: 600; }
+
+  .settings-card {
+    margin: 0 14px 12px;
+    border-radius: 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    cursor: pointer;
+  }
+  .settings-row:last-child { border-bottom: none; }
+  .settings-row-title { font-size: 13.5px; font-weight: 500; display: flex; align-items: center; gap: 7px; }
+  .settings-row-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+
+  .version-pill {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: var(--accent); color: #fff;
+  }
+  .version-pill.up-to-date { background: rgba(16,185,129,0.16); color: var(--ok); }
+
+  .switch-btn {
+    width: 44px; height: 24px; border-radius: 999px; background: var(--bg-panel);
+    border: 1px solid var(--border-subtle); position: relative; flex-shrink: 0; cursor: pointer;
+    transition: background var(--dur-micro), border-color var(--dur-micro);
+  }
+  .switch-btn.on { background: var(--accent); border-color: var(--accent); }
+  .switch-btn::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
+    border-radius: 999px; background: #fff; transition: transform var(--dur-enter) var(--ease-spring);
+  }
+  .switch-btn.on::after { transform: translateX(20px); }
+
+  .history-view {
+    position: absolute; inset: 0; z-index: 52; background: var(--bg-base);
+    display: flex; flex-direction: column;
+    transform: translateX(102%);
+    transition: transform var(--dur-enter) var(--ease-out);
+    pointer-events: none;
+  }
+  .phone-screen.history-open .history-view { transform: translateX(0); pointer-events: auto; }
+  .history-item-wrap {
+    overflow: hidden; max-height: 86px; margin-bottom: 10px;
+    transition: max-height calc(260ms * var(--speed)) var(--ease-out), margin-bottom calc(260ms * var(--speed)) var(--ease-out), opacity calc(180ms * var(--speed)), transform calc(210ms * var(--speed));
+  }
+  .history-item-wrap.removing { transform: translateX(-44px); opacity: 0; max-height: 0; margin-bottom: 0; }
+  .history-card {
+    display: flex; align-items: center; gap: 11px; padding: 9px 10px;
+    border-radius: 10px; background: var(--bg-card); border: 1px solid var(--border-subtle);
+  }
+  .history-thumb-169 {
+    width: 96px; aspect-ratio: 16 / 9; border-radius: 6px; position: relative; overflow: hidden; flex-shrink: 0;
+  }
+
+  /* ================= BOTTOM SHEET & DIALOG & TOAST ================= */
+  .sheet-scrim {
+    position: absolute; inset: 0; background: var(--scrim); opacity: 0; pointer-events: none; z-index: 70;
+    transition: opacity var(--dur-enter) var(--ease-out);
+  }
+  .phone-screen.sheet-open .sheet-scrim { opacity: 1; pointer-events: auto; }
+
+  .floating-sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 72;
+    background: var(--bg-card); border-top: 1px solid var(--border-strong);
+    border-radius: 20px 20px 0 0; box-shadow: var(--shadow-elev);
+    padding: 10px 16px 18px;
+    transform: translateY(105%);
+    transition: transform var(--dur-enter) var(--ease-spring);
+  }
+  .phone-screen.sheet-open .floating-sheet { transform: translateY(0); }
+  .sheet-handle { width: 34px; height: 4px; border-radius: 4px; background: var(--border-strong); margin: 0 auto 12px; }
+
+  .dialog-backdrop {
+    position: absolute; inset: 0; z-index: 80; background: var(--scrim);
+    display: flex; align-items: center; justify-content: center; padding: 22px;
+    opacity: 0; pointer-events: none; transition: opacity var(--dur-enter) var(--ease-out);
+  }
+  .dialog-backdrop.open { opacity: 1; pointer-events: auto; }
+  .dialog-card {
+    width: 100%; border-radius: 18px; background: var(--bg-card); border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-elev); padding: 18px 16px 14px;
+    transform: scale(0.93); transition: transform var(--dur-enter) var(--ease-spring);
+  }
+  .dialog-backdrop.open .dialog-card { transform: scale(1); }
+  .dialog-progress { height: 5px; border-radius: 5px; background: var(--bg-panel); overflow: hidden; margin-bottom: 12px; display: none; }
+  .dialog-progress.show { display: block; }
+  .dialog-progress > i { display: block; height: 100%; width: 0%; background: var(--accent); transition: width 0.25s ease-out; }
+
+  .toast-pill {
+    position: absolute; left: 50%; bottom: 72px; transform: translate(-50%, 12px);
+    z-index: 90; padding: 7px 14px; border-radius: 999px;
+    background: rgba(18, 19, 24, 0.94); color: #F9FAFB; font-size: 11.5px; font-weight: 600;
+    white-space: nowrap; opacity: 0; pointer-events: none;
+    transition: transform var(--dur-enter) var(--ease-spring), opacity var(--dur-exit);
+  }
+  .toast-pill.show { opacity: 1; transform: translate(-50%, 0); }
+
+  /* ================= RIGHT INSPECTOR ================= */
+  .inspector-col {
+    background: var(--bg-workbench);
+    padding: 18px 22px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  .ins-title { font-size: 17px; font-weight: 800; margin: 0; }
+  .ins-sub { font-size: 12px; color: var(--text-secondary); margin-top: 3px; }
+  .ins-card {
+    background: var(--bg-workbench-card);
+    border: 1px solid var(--border-workbench);
+    border-radius: 14px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .ins-card-title { font-size: 12px; font-weight: 800; display: flex; align-items: center; justify-content: space-between; }
+  .ins-card-title span.tag { font-size: 10.5px; font-weight: 500; color: var(--text-tertiary); }
+
+  .control-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .seg-btn {
+    padding: 8px 9px; border-radius: 9px; background: var(--bg-panel); border: 1px solid var(--border-subtle);
+    color: var(--text-secondary); font-size: 11.5px; font-weight: 700; cursor: pointer; text-align: center;
+  }
+  .seg-btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+
+  .trigger-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .trigger-btn {
+    padding: 9px 11px; border-radius: 10px; background: var(--bg-panel); border: 1px solid var(--border-subtle);
+    color: var(--text-primary); text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 2px;
+  }
+  .trigger-btn:hover { border-color: var(--accent); }
+  .trigger-btn strong { font-size: 12px; font-weight: 700; }
+  .trigger-btn span { font-size: 10.5px; color: var(--text-secondary); }
+
+  .telemetry-log {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; background: var(--bg-base); border: 1px solid var(--border-subtle);
+    border-radius: 10px; padding: 9px 10px; height: 130px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .log-line { display: flex; gap: 8px; color: var(--text-secondary); }
+  .log-line .t { color: var(--text-tertiary); flex-shrink: 0; }
+  .log-line .k { color: var(--accent); font-weight: 700; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<div class="studio">
+  <section class="stage-col">
+    <div class="stage-caption">
+      <span class="dot-live"></span>
+      <span>1:1 对齐原项目真实按钮与图标 · 右滑订阅源 / 左滑栏目 / 三段式共享元素直连</span>
+    </div>
+
+    <div class="phone-bezel">
+      <div class="phone-screen" id="phoneScreen">
+        <div class="status-notch"></div>
+        <div class="status-bar tabular">
+          <span>22:09</span>
+          <span style="opacity:0.8;">5G · 96%</span>
+        </div>
+
+        <div class="app-viewport" id="appViewport">
+          <div class="tab-stage" id="tabStage">
+            <!-- TAB 0: 片库 -->
+            <div class="tab-page active" id="tab-0">
+              <header class="catalog-header">
+                <button class="btn-e-dot pressable" id="btnEDot" title="点击或右滑打开订阅源">e<span class="dot">·</span></button>
+                <button class="btn-fuck pressable" id="btnFuck" title="随机快播">F<span class="mosaic"></span>K</button>
+                <button class="btn-gridview pressable" id="btnGridView" title="点击或左滑切换源内栏目">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
+                  <span class="active-dot"></span>
+                </button>
+              </header>
+
+              <div class="hero-banner pressable" id="homeHeroBanner" data-movie-id="m1">
+                <div class="hero-bg"></div>
+                <div class="hero-scrim"></div>
+                <div class="hero-content">
+                  <span class="hero-tag">4K HDR · 精选推荐</span>
+                  <h3 class="hero-title">沙丘：无尽星海</h3>
+                  <div class="hero-sub">2026 · 科幻 / 史诗 · 点击海报体验「墙 → 详情 → 播放」三段共享元素</div>
+                </div>
+              </div>
+
+              <div class="catalog-subbar">
+                <div class="subbar-left">
+                  <button class="flat-pill pressable" id="btnSourcePill">
+                    <span class="accent-dot"></span>
+                    <span id="activeSourceLabel">极速影库 4K</span>
+                  </button>
+                  <button class="flat-pill pressable" id="btnCategoryPill">
+                    <span id="activeCategoryLabel">全部</span>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+                  </button>
+                </div>
+                <button class="btn-tune-filter pressable" id="btnTuneFilter">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+                  <span>筛选</span>
+                  <span class="f-dot"></span>
+                </button>
+              </div>
+
+              <div class="poster-grid" id="catalogGrid"></div>
+            </div>
+
+            <!-- TAB 1: 收藏 -->
+            <div class="tab-page" id="tab-1">
+              <div class="tab-header">
+                <div style="display:flex;align-items:baseline;gap:8px;">
+                  <h2>我的收藏</h2>
+                  <span class="tabular" id="favCountText" style="font-size:13px;color:var(--text-tertiary);">3</span>
+                </div>
+                <button class="plain-icon-btn pressable" id="btnFavOpenHistory" title="观看历史">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                </button>
+              </div>
+              <div class="poster-grid" id="favGrid"></div>
+            </div>
+
+            <!-- TAB 2: 搜索 -->
+            <div class="tab-page" id="tab-2">
+              <div style="padding:10px 14px;display:flex;flex-direction:column;gap:10px;">
+                <div class="search-pill-input">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></svg>
+                  <input type="text" id="searchInput" placeholder="聚合搜索 AList 网盘 + Emby + TVBox" />
+                  <button class="plain-icon-btn pressable" id="btnClearSearch" style="width:28px;height:28px;display:none;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                  </button>
+                </div>
+
+                <div class="flat-chip-row" id="searchSourceFilterRow">
+                  <button class="source-filter-pill active pressable" data-src="全部">全部</button>
+                  <button class="source-filter-pill pressable" data-src="AList">AList</button>
+                  <button class="source-filter-pill pressable" data-src="Emby">Emby</button>
+                  <button class="source-filter-pill pressable" data-src="TVBox">TVBox</button>
+                </div>
+
+                <div id="recentSearchSection">
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                    <span style="font-size:13px;color:var(--text-secondary);font-weight:500;">最近搜索</span>
+                    <button class="plain-icon-btn pressable" id="btnClearRecent" style="width:30px;height:30px;color:var(--text-tertiary);">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+                    </button>
+                  </div>
+                  <div class="flat-chip-row" id="recentPills">
+                    <button class="source-filter-pill pressable" data-term="星海">星海</button>
+                    <button class="source-filter-pill pressable" data-term="寒夜">寒夜</button>
+                    <button class="source-filter-pill pressable" data-term="长安">长安</button>
+                  </div>
+                </div>
+              </div>
+              <div class="poster-grid" id="searchGrid"></div>
+            </div>
+
+            <!-- TAB 3: 设置 -->
+            <div class="tab-page" id="tab-3">
+              <div class="tab-header"><h2>设置与片源</h2></div>
+
+              <div class="seg-track right-active" id="settingsSegTrack">
+                <div class="seg-slider"></div>
+                <button class="seg-tab-btn" data-seg="0">片源管理 (5)</button>
+                <button class="seg-tab-btn active" data-seg="1">通用设置</button>
+              </div>
+
+              <div id="settingsSourcesPane" style="display:none;padding-bottom:16px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 14px 8px;">
+                  <span style="font-size:13px;color:var(--text-secondary);font-weight:500;">已配置片源 (5)</span>
+                  <div style="display:flex;gap:2px;">
+                    <button class="plain-icon-btn pressable" id="btnSyncSubs" title="刷新订阅" style="width:34px;height:34px;">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 0 1-15.5 6.3M3 12a9 9 0 0 1 15.5-6.3M21 5v4h-4M3 19v-4h4"/></svg>
+                    </button>
+                    <button class="plain-icon-btn pressable" id="btnPingAll" title="全源测速" style="width:34px;height:34px;">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 14l4-4M4.9 19a9 9 0 1 1 14.2 0"/></svg>
+                    </button>
+                    <button class="plain-icon-btn pressable" id="btnAddSource" title="新增片源" style="width:34px;height:34px;color:var(--accent);">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="settings-card" id="settingsSourceList"></div>
+              </div>
+
+              <div id="settingsGeneralPane" style="padding-bottom:16px;">
+                <div class="settings-card">
+                  <div class="settings-row pressable" id="rowToggleTheme">
+                    <div>
+                      <div class="settings-row-title" id="themeRowLabel">深色极夜模式</div>
+                      <div class="settings-row-sub">外观与播放 · 极夜深色 / 纸墨浅色</div>
+                    </div>
+                    <span style="font-size:12px;color:var(--accent);font-weight:600;">切换</span>
+                  </div>
+                  <div class="settings-row" id="rowMotionSkin">
+                    <div>
+                      <div class="settings-row-title">动效皮肤（丝滑模式）</div>
+                      <div class="settings-row-sub">右滑片源、左滑栏目、三段式共享元素与触感反馈</div>
+                    </div>
+                    <div class="switch-btn on" id="swMotion"></div>
+                  </div>
+                  <div class="settings-row" id="rowMultiRange">
+                    <div>
+                      <div class="settings-row-title">网盘多线程分片加速</div>
+                      <div class="settings-row-sub">原生 HTTP/2 长连接 + 128MB 缓冲</div>
+                    </div>
+                    <div class="switch-btn" id="swMultiRange"></div>
+                  </div>
+                </div>
+
+                <div class="settings-card">
+                  <div class="settings-row pressable" id="rowCheckUpdate">
+                    <div>
+                      <div class="settings-row-title">
+                        检查应用更新
+                        <span class="version-pill" id="settingsUpdateBadge">发现 v2.8.0</span>
+                      </div>
+                      <div class="settings-row-sub tabular" id="settingsVersionSub">当前版本 v2.7.5 (257)</div>
+                    </div>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--text-tertiary)" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>
+                  </div>
+                  <div class="settings-row pressable" id="rowRestoreSources">
+                    <div>
+                      <div class="settings-row-title">恢复默认 TVBox 片源</div>
+                      <div class="settings-row-sub">重置内置 5 个默认片源</div>
+                    </div>
+                  </div>
+                  <div class="settings-row pressable" id="rowClearCache">
+                    <div>
+                      <div class="settings-row-title">清除本地缓存</div>
+                      <div class="settings-row-sub">清理片源索引、Media3 分段与封面缓存</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <nav class="bottom-nav" id="bottomNav">
+            <div class="nav-top-rail" id="navTopRail"></div>
+            <button class="nav-item active" data-tab="0">
+              <span class="nav-icon-wrap">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/><path d="M3 10h18"/><path d="M7.5 6l2 4M13.5 6l2 4"/></svg>
+              </span>
+              <span class="nav-label">片库</span>
+            </button>
+            <button class="nav-item" data-tab="1">
+              <span class="nav-icon-wrap">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>
+              </span>
+              <span class="nav-label">收藏</span>
+            </button>
+            <button class="nav-item" data-tab="2">
+              <span class="nav-icon-wrap">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></svg>
+              </span>
+              <span class="nav-label">搜索</span>
+            </button>
+            <button class="nav-item" data-tab="3">
+              <span class="nav-icon-wrap">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span class="update-dot" id="navUpdateDot"></span>
+              </span>
+              <span class="nav-label">设置</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="drawer-scrim" id="drawerScrim"></div>
+
+        <aside class="glass-drawer left" id="leftDrawer">
+          <div class="drawer-head">
+            <div>
+              <div class="drawer-title">订阅源与片源</div>
+              <div class="drawer-sub">右滑屏幕弹出 · 3D 景深退让</div>
+            </div>
+            <button class="plain-icon-btn pressable" id="btnCloseLeft" style="width:32px;height:32px;">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="drawer-body" id="sourceDrawerList"></div>
+        </aside>
+
+        <aside class="glass-drawer right" id="rightDrawer">
+          <div class="drawer-head">
+            <div>
+              <div class="drawer-title">源内栏目</div>
+              <div class="drawer-sub">左滑屏幕弹出</div>
+            </div>
+            <button class="plain-icon-btn pressable" id="btnCloseRight" style="width:32px;height:32px;">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="drawer-body" id="categoryDrawerList"></div>
+        </aside>
+
+        <div class="shared-hero-flyer" id="sharedHeroFlyer"></div>
+
+        <div class="detail-view" id="detailView">
+          <div class="sub-topbar">
+            <button class="plain-icon-btn pressable" id="btnDetailBack" title="返回片库">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <div class="sub-topbar-title" id="detailTopTitle">沙丘：无尽星海</div>
+          </div>
+
+          <div class="detail-scroll">
+            <div class="detail-hero-card" id="detailHeroCard">
+              <div class="poster-grad" id="detailHeroBg"></div>
+              <div class="poster-monogram" id="detailHeroMono"></div>
+              <div class="detail-hero-scrim"></div>
+            </div>
+
+            <div class="detail-reveal" style="transition-delay:45ms">
+              <h1 class="detail-title" id="detailTitle">沙丘：无尽星海</h1>
+              <div class="detail-en" id="detailEn">DUNE HORIZON</div>
+              <div class="detail-rating-row" id="detailMetaRow"></div>
+              <div class="spec-row" id="detailSpecsRow"></div>
+            </div>
+
+            <div class="detail-action-row detail-reveal" id="detailActionBar" style="transition-delay:90ms">
+              <button class="btn-play-main pressable" id="btnStartPlay">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5l13 7-13 7V5z"/></svg>
+                <span>立即播放</span>
+              </button>
+              <button class="btn-square-action pressable" id="btnDetailRoute" title="切换线路">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M16 3l4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/></svg>
+                <span class="health-dot"></span>
+              </button>
+              <button class="btn-square-action pressable" id="btnDetailBookmark" title="收藏（书签）">
+                <svg id="detailBookmarkSvg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>
+              </button>
+            </div>
+
+            <div class="synopsis-card detail-reveal" id="synopsisCard" style="transition-delay:130ms">
+              <div class="synopsis-text">
+                导演：丹尼斯 · 主演：蒂莫西、赞达亚。在遥远的星际边缘，流亡舰队穿越重力风暴寻找共振灯塔。点「立即播放」可体验详情页顶部 16:9 头图直接平滑放大为播放页银幕的共享元素过渡。
+              </div>
+              <div id="synopsisToggle" style="font-size:11px;color:var(--accent);font-weight:600;margin-top:5px;">展开简介</div>
+            </div>
+
+            <div class="detail-reveal" style="transition-delay:170ms">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <strong style="font-size:13.5px;">选集列表</strong>
+                <button class="flat-pill pressable" id="btnSortEp" style="height:24px;font-size:11px;">正序</button>
+              </div>
+              <div class="ep-grid" id="detailEpGrid"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="player-view" id="playerView">
+          <div class="player-stage" id="playerStage">
+            <div class="player-visual" id="playerVisual"></div>
+            <div class="player-osd">
+              <div class="player-osd-top">
+                <button class="player-osd-btn pressable" id="btnPlayerBack" title="返回详情（共享头图飞回）">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+                </button>
+                <div style="flex:1;min-width:0;padding:0 4px;">
+                  <div id="playerTitleText" style="font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">沙丘：无尽星海 · 第1集</div>
+                  <div style="font-size:10.5px;color:#93C5FD;">专线 4K · Media3 硬解</div>
+                </div>
+                <button class="player-osd-btn pressable" id="btnPlayerBookmark" title="收藏（书签）">
+                  <svg id="playerBookmarkSvg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>
+                </button>
+                <button class="player-osd-btn pressable" id="btnPlayerPip" title="缩小为单手悬浮小窗">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor"/></svg>
+                </button>
+                <button class="player-osd-btn pressable" id="btnPlayerSettings" title="播放设置">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                </button>
+              </div>
+
+              <button class="player-center-vector pressable" id="btnPlayerPlayToggle">
+                <svg id="iconPlayerState" width="30" height="30" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>
+              </button>
+
+              <div>
+                <div class="player-progress-bar"><div class="player-progress-fill" id="playerProgressFill"></div></div>
+                <div class="player-osd-bottom tabular">
+                  <span>14:22 / 42:10</span>
+                  <span>1.0× · 自适应</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="player-below">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="flat-pill soft-active pressable" id="btnPlayerToPip" style="height:32px;">缩成单手小窗逛片库</button>
+              <button class="flat-pill pressable" id="btnPlayerOpenDrawer" style="height:32px;background:#181920;border-color:rgba(255,255,255,0.12);color:#F3F4F6;">线路 / 倍速</button>
+            </div>
+            <div>
+              <div style="font-size:13px;font-weight:700;margin-bottom:8px;">快速选集</div>
+              <div class="ep-grid" id="playerEpGrid"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="history-view" id="historyView">
+          <div class="sub-topbar" style="justify-content:space-between;padding-right:8px;">
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button class="plain-icon-btn pressable" id="btnHistoryBack">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+              </button>
+              <span style="font-size:17px;font-weight:600;">观看历史</span>
+              <span class="tabular" id="historyCountText" style="font-size:13px;color:var(--text-tertiary);margin-left:4px;">3</span>
+            </div>
+            <button class="plain-icon-btn pressable" id="btnClearHistory" title="清空历史" style="color:var(--danger);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+            </button>
+          </div>
+          <div style="padding:8px 14px;overflow-y:auto;flex:1;" id="historyList"></div>
+        </div>
+
+        <div class="mini-player" id="miniPlayer">
+          <div class="mini-video-area" id="miniDragArea">
+            <div class="player-visual" id="miniVisual"></div>
+            <div class="mini-drag-handle"></div>
+            <div class="mini-title-chip">
+              <span id="miniTitleText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:155px;">沙丘：无尽星海 · 01</span>
+              <span class="tabular" style="font-size:9.5px;opacity:0.85;">14:22</span>
+            </div>
+          </div>
+          <div class="mini-progress-seam"><i id="miniProgressFill"></i></div>
+          <div class="mini-dock">
+            <button class="mini-dock-btn" id="btnMiniPlay" title="播放/暂停">
+              <svg id="iconMiniPlay" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+            </button>
+            <button class="mini-dock-btn" id="btnMiniNext" title="下一集">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 5l9 7-9 7V5z" fill="currentColor"/><path d="M18 5v14"/></svg>
+            </button>
+            <button class="mini-dock-btn" id="btnMiniExpand" title="展开全屏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+            <button class="mini-dock-btn" id="btnMiniClose" title="关闭小窗">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="sheet-scrim" id="sheetScrim"></div>
+        <div class="floating-sheet" id="floatingSheet">
+          <div class="sheet-handle"></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <strong id="sheetTitle" style="font-size:15px;">排序与画质筛选</strong>
+            <span id="sheetMeta" style="font-size:11px;color:var(--accent);font-weight:600;"></span>
+          </div>
+          <div id="sheetBody" style="display:flex;flex-direction:column;gap:12px;"></div>
+        </div>
+
+        <div class="dialog-backdrop" id="dialogBackdrop">
+          <div class="dialog-card">
+            <div style="font-size:11px;font-weight:700;color:var(--accent);margin-bottom:6px;">发现新版本 · OTA</div>
+            <div style="font-size:15px;font-weight:700;margin-bottom:6px;">short-video v2.8.0 已就绪</div>
+            <div style="font-size:12px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px;">
+              包含三段式共享元素转场（海报墙 → 详情头图 → 播放银幕）、无残留锁步底栏切换与单手拇指小窗。
+            </div>
+            <div class="dialog-progress" id="dialogProgress"><i id="dialogProgressBar"></i></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <button class="btn-square-action pressable" id="btnDialogCancel" style="width:100%;height:38px;font-size:12.5px;font-weight:600;">稍后提醒</button>
+              <button class="btn-play-main pressable" id="btnDialogConfirm" style="height:38px;font-size:12.5px;">立即更新</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="toast-pill" id="toastPill">已切换</div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="inspector-col">
+    <div>
+      <h1 class="ins-title">short-video · 原项目真实控件动效验收台 v3</h1>
+      <div class="ins-sub">已 1:1 映射原项目真实 Kotlin 组件（DualTrackApp / CatalogScreen / DetailScreen / SearchScreen / SettingsAndSourceScreens），后续按钮与动效迭代均以此为基线修改替换。</div>
+    </div>
+
+    <div class="ins-card">
+      <div class="ins-card-title">
+        <span>全局动效倍率与对比开关</span>
+        <span class="tag">0.5× / 0.25× 逐帧检查衔接</span>
+      </div>
+      <div class="control-grid" id="speedControls">
+        <button class="seg-btn active pressable" data-speed="1">1.0× 正常</button>
+        <button class="seg-btn pressable" data-speed="2">0.5× 慢放</button>
+        <button class="seg-btn pressable" data-speed="4">0.25× 逐帧</button>
+      </div>
+      <div class="control-grid" style="grid-template-columns:1fr 1fr;">
+        <button class="seg-btn active pressable" id="insToggleMotion">动效皮肤：已开启</button>
+        <button class="seg-btn active pressable" id="insToggleTheme">主题：极夜深色</button>
+      </div>
+    </div>
+
+    <div class="ins-card">
+      <div class="ins-card-title">
+        <span>基线 7 项核心动效 · 一键直达</span>
+        <span class="tag">100% 映射原项目真实组件</span>
+      </div>
+      <div class="trigger-grid">
+        <button class="trigger-btn pressable" id="trigNav">
+          <strong>1. 无套框底栏 + 锁步切页</strong>
+          <span>顶边滑动红轨 + 零残留同步推拉 + 4 个真实图标精修</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigLeftDrawer">
+          <strong>2A. 右滑弹出订阅源抽屉</strong>
+          <span>也可在手机屏内直接手指向右滑触发</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigRightDrawer">
+          <strong>2B. 左滑弹出源内栏目</strong>
+          <span>也可点右上角 4 宫格或向左滑触发</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigWallToDetail">
+          <strong>3. 电影墙 → 详情 16:9 头图</strong>
+          <span>共享海报精准放大落入真实 16:9 卡片槽位</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigDetailToPlayer">
+          <strong>4. 详情头图 → 播放银幕</strong>
+          <span>顶部 16:9 头图直接平滑放大为播放画面，返回原路飞回</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigMiniPip">
+          <strong>5. 单手拇指小窗（已定型）</strong>
+          <span>默认右下拇指区，支持自由拖曳吸附四角</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigUpdate">
+          <strong>6. 设置红点 + OTA 升级弹窗</strong>
+          <span>设置 Tab 呼吸红点 + 进度条更新消除</span>
+        </button>
+        <button class="trigger-btn pressable" id="trigBookmark">
+          <strong>7. 真实书签收藏联动</strong>
+          <span>Bookmark 书签图标 + 详情/播放/收藏页三端一致</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="ins-card" style="flex:1;min-height:155px;">
+      <div class="ins-card-title">
+        <span>实时动效遥测日志</span>
+        <button class="seg-btn pressable" id="btnClearLog" style="padding:3px 8px;font-size:10.5px;">清空</button>
+      </div>
+      <div class="telemetry-log tabular" id="telemetryLog"></div>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const MOVIES = [
+    { id: "m1", title: "沙丘：无尽星海", en: "DUNE HORIZON", kanji: "星海", year: 2026, region: "欧美", cat: "电影", rating: 9.1, tag: "4K HDR", source: "Emby", specs: ["4K", "HDR10", "杜比全景声"], grad: "linear-gradient(155deg,#3B1D36 0%,#141622 58%,#7C1D35 100%)" },
+    { id: "m2", title: "霓虹寒夜", en: "NEON FROST", kanji: "寒夜", year: 2026, region: "日韩", cat: "电影", rating: 8.7, tag: "4K", source: "AList", specs: ["4K", "60fps"], grad: "linear-gradient(155deg,#0F2942 0%,#121420 55%,#1D4E5F 100%)" },
+    { id: "m3", title: "长安风起时", en: "CHANG AN WIND", kanji: "风起", year: 2025, region: "国产", cat: "剧集", rating: 8.9, tag: "更新至24", source: "TVBox", specs: ["1080P", "高码率"], grad: "linear-gradient(155deg,#3D2614 0%,#161314 60%,#78350F 100%)" },
+    { id: "m4", title: "零号机甲诗篇", en: "UNIT ZERO", kanji: "零号", year: 2026, region: "日韩", cat: "动漫", rating: 9.3, tag: "4K", source: "Emby", specs: ["4K", "FLAC"], grad: "linear-gradient(155deg,#1E1B4B 0%,#11131C 55%,#4C1D95 100%)" },
+    { id: "m5", title: "深海静默者", en: "ABYSSAL", kanji: "深海", year: 2025, region: "欧美", cat: "纪录片", rating: 9.0, tag: "4K IMAX", source: "AList", specs: ["4K", "IMAX"], grad: "linear-gradient(155deg,#082F49 0%,#0B131E 58%,#0E7490 100%)" },
+    { id: "m6", title: "雨夜追光", en: "RAIN CHASER", kanji: "追光", year: 2026, region: "国产", cat: "剧集", rating: 8.5, tag: "全16集", source: "TVBox", specs: ["1080P"], grad: "linear-gradient(155deg,#271A38 0%,#14141B 58%,#881337 100%)" },
+    { id: "m7", title: "极地风暴眼", en: "POLAR EYE", kanji: "风暴", year: 2025, region: "欧美", cat: "电影", rating: 8.4, tag: "HD", source: "TVBox", specs: ["1080P"], grad: "linear-gradient(155deg,#1E293B 0%,#0F172A 55%,#334155 100%)" },
+    { id: "m8", title: "星轨漫游", en: "ORBIT DRIFT", kanji: "星轨", year: 2026, region: "日韩", cat: "动漫", rating: 9.2, tag: "4K", source: "Emby", specs: ["4K", "HDR"], grad: "linear-gradient(155deg,#31102F 0%,#11131C 55%,#9D174D 100%)" },
+    { id: "m9", title: "山河手记", en: "RIVER NOTES", kanji: "山河", year: 2024, region: "国产", cat: "纪录片", rating: 9.4, tag: "4K", source: "AList", specs: ["4K", "原盘"], grad: "linear-gradient(155deg,#064E3B 0%,#0F1916 58%,#047857 100%)" }
+  ];
+
+  const SOURCES = [
+    { id: "s0", name: "全部聚合", type: "Emby + AList + TVBox", latency: "32ms", enabled: true },
+    { id: "s1", name: "极速影库 4K", type: "Emby 专线", latency: "38ms", enabled: true },
+    { id: "s2", name: "AList 私人网盘", type: "AList 直链", latency: "46ms", enabled: true },
+    { id: "s3", name: "TVBox 主力源", type: "TVBox 订阅", latency: "54ms", enabled: true },
+    { id: "s4", name: "纯净直播频道", type: "Live 直播", latency: "29ms", enabled: true }
+  ];
+
+  const CATEGORIES = ["全部", "电影", "剧集", "动漫", "纪录片"];
+
+  const state = {
+    speed: 1,
+    motionOn: true,
+    theme: "dark",
+    activeTab: 0,
+    tabAnimating: false,
+    activeSourceIdx: 1,
+    activeCategory: "全部",
+    sortMode: "热度",
+    only4k: false,
+    searchSourceFilter: "全部",
+    currentMovie: MOVIES[0],
+    currentEp: 1,
+    epAsc: true,
+    isPlaying: true,
+    progress: 34,
+    favIds: new Set(["m1", "m4", "m8"]),
+    history: [
+      { id: "m1", ep: 3, pct: 0.42, watched: "14:22", rel: "10 分钟前" },
+      { id: "m4", ep: 8, pct: 0.78, watched: "19:05", rel: "昨天" },
+      { id: "m3", ep: 12, pct: 0.65, watched: "36:40", rel: "3 天前" }
+    ],
+    hasUpdate: true,
+    lastSourcePosterEl: null,
+    miniOpen: false,
+    miniPos: null
+  };
+
+  const root = document.documentElement;
+  const phoneScreen = document.getElementById("phoneScreen");
+  const bottomNav = document.getElementById("bottomNav");
+  const navTopRail = document.getElementById("navTopRail");
+  const navItems = [...bottomNav.querySelectorAll(".nav-item")];
+  const tabPages = [...document.querySelectorAll(".tab-page")];
+  const sharedHeroFlyer = document.getElementById("sharedHeroFlyer");
+  const detailView = document.getElementById("detailView");
+  const detailHeroCard = document.getElementById("detailHeroCard");
+  const playerView = document.getElementById("playerView");
+  const playerStage = document.getElementById("playerStage");
+  const miniPlayer = document.getElementById("miniPlayer");
+  const telemetryLog = document.getElementById("telemetryLog");
+
+  function dur(ms) { return state.motionOn ? Math.round(ms * state.speed) : 0; }
+
+  function logEvent(tag, msg) {
+    const ts = new Date().toTimeString().slice(0, 8);
+    const div = document.createElement("div");
+    div.className = "log-line";
+    div.innerHTML = `<span class="t">${ts}</span><span class="k">[${tag}]</span><span>${msg}</span>`;
+    telemetryLog.prepend(div);
+    if (telemetryLog.children.length > 40) telemetryLog.lastChild.remove();
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toastPill");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 1650);
+  }
+
+  function nudgeSiblings(container, clicked, selector) {
+    if (!state.motionOn) return;
+    const list = [...container.querySelectorAll(selector)];
+    const i = list.indexOf(clicked);
+    if (i > 0) {
+      list[i - 1].classList.remove("nudge-left");
+      void list[i - 1].offsetWidth;
+      list[i - 1].classList.add("nudge-left");
+    }
+    if (i >= 0 && i < list.length - 1) {
+      list[i + 1].classList.remove("nudge-right");
+      void list[i + 1].offsetWidth;
+      list[i + 1].classList.add("nudge-right");
+    }
+  }
+
+  function getRailCenterX(idx) {
+    const btn = navItems[idx];
+    return btn.offsetLeft + (btn.offsetWidth - 30) / 2;
+  }
+
+  function placeTopRailImmediate(idx) {
+    navTopRail.style.width = "30px";
+    navTopRail.style.transform = `translateX(${getRailCenterX(idx)}px)`;
+  }
+
+  function triggerNavIconAnim(idx) {
+    if (!state.motionOn) return;
+    const wrap = navItems[idx].querySelector(".nav-icon-wrap");
+    const map = ["nav-anim-movie", "nav-anim-bookmark", "nav-anim-search", "nav-anim-settings"];
+    wrap.classList.remove(...map);
+    void wrap.offsetWidth;
+    wrap.classList.add(map[idx]);
+  }
+
+  function switchTab(nextIdx) {
+    const prevIdx = state.activeTab;
+    if (nextIdx === prevIdx || state.tabAnimating) {
+      if (nextIdx === prevIdx) triggerNavIconAnim(nextIdx);
+      return;
+    }
+    const dir = nextIdx > prevIdx ? 1 : -1;
+    navItems.forEach((b, i) => b.classList.toggle("active", i === nextIdx));
+
+    const startX = getRailCenterX(prevIdx);
+    const endX = getRailCenterX(nextIdx);
+    if (state.motionOn) {
+      const stretchW = Math.min(Math.abs(endX - startX) * 0.55 + 30, 86);
+      const midX = dir > 0 ? startX + (endX - startX) * 0.25 : endX;
+      navTopRail.animate([
+        { transform: `translateX(${startX}px)`, width: "30px" },
+        { transform: `translateX(${midX}px)`, width: `${stretchW}px`, offset: 0.44 },
+        { transform: `translateX(${endX}px)`, width: "30px" }
+      ], { duration: dur(320), easing: "cubic-bezier(0.22, 1.16, 0.36, 1)", fill: "forwards" });
+    } else {
+      placeTopRailImmediate(nextIdx);
+    }
+
+    triggerNavIconAnim(nextIdx);
+
+    const prevPage = tabPages[prevIdx];
+    const nextPage = tabPages[nextIdx];
+    state.activeTab = nextIdx;
+
+    if (nextIdx === 1) renderFavs();
+    if (nextIdx === 2) renderSearch();
+
+    if (state.motionOn) {
+      state.tabAnimating = true;
+      prevPage.classList.remove("active");
+      prevPage.classList.add("leaving");
+      nextPage.classList.add("active");
+
+      const d = dur(280);
+      const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
+      const aOut = prevPage.animate([
+        { transform: "translateX(0%)" },
+        { transform: `translateX(${-dir * 100}%)` }
+      ], { duration: d, easing });
+
+      const aIn = nextPage.animate([
+        { transform: `translateX(${dir * 100}%)` },
+        { transform: "translateX(0%)" }
+      ], { duration: d, easing });
+
+      aIn.onfinish = () => {
+        prevPage.classList.remove("leaving");
+        aOut.cancel();
+        aIn.cancel();
+        state.tabAnimating = false;
+      };
+    } else {
+      prevPage.classList.remove("active", "leaving");
+      nextPage.classList.add("active");
+    }
+
+    logEvent("锁步切页", `Tab ${prevIdx} → ${nextIdx}（同步 100% 推拉，零旧页残留 + 顶轨拉伸）`);
+  }
+
+  navItems.forEach((b, i) => b.addEventListener("click", () => switchTab(i)));
+
+  function getFilteredMovies() {
+    return MOVIES.filter(m => {
+      if (state.activeCategory !== "全部" && m.cat !== state.activeCategory) return false;
+      if (state.only4k && !m.tag.includes("4K")) return false;
+      return true;
+    }).sort((a, b) => {
+      if (state.sortMode === "评分") return b.rating - a.rating;
+      if (state.sortMode === "最新") return b.year - a.year;
+      return 0;
+    });
+  }
+
+  function posterHTML(m, idx = 0) {
+    return `
+      <div class="poster-card stagger-in" data-movie-id="${m.id}" style="animation-delay:${idx * 22}ms">
+        <div class="poster-art">
+          <div class="poster-grad" style="background:${m.grad}"></div>
+          <div class="poster-monogram">
+            <span class="big-kanji">${m.kanji}</span>
+            <span class="en-sub">${m.en}</span>
+          </div>
+          <span class="poster-badge">${m.tag}</span>
+          <span class="poster-score tabular">${m.rating.toFixed(1)}</span>
+        </div>
+        <div class="poster-name">${m.title}</div>
+      </div>`;
+  }
+
+  function bindPosterClicks(container) {
+    container.querySelectorAll("[data-movie-id]").forEach(el => {
+      el.addEventListener("click", () => {
+        const movie = MOVIES.find(m => m.id === el.dataset.movieId) || MOVIES[0];
+        const art = el.querySelector(".poster-art") || el;
+        openDetailWithSharedHero(movie, art);
+      });
+    });
+  }
+
+  function renderCatalog() {
+    const list = getFilteredMovies();
+    const grid = document.getElementById("catalogGrid");
+    grid.innerHTML = list.map((m, i) => posterHTML(m, i)).join("");
+    bindPosterClicks(grid);
+
+    const filterActive = state.sortMode !== "热度" || state.only4k;
+    document.getElementById("btnTuneFilter").classList.toggle("active", filterActive);
+    const catActive = state.activeCategory !== "全部";
+    document.getElementById("btnGridView").classList.toggle("active", catActive);
+    document.getElementById("btnCategoryPill").classList.toggle("soft-active", catActive);
+    document.getElementById("activeCategoryLabel").textContent = state.activeCategory;
+  }
+
+  function renderFavs() {
+    const list = MOVIES.filter(m => state.favIds.has(m.id));
+    document.getElementById("favCountText").textContent = list.length;
+    const grid = document.getElementById("favGrid");
+    grid.innerHTML = list.length
+      ? list.map((m, i) => posterHTML(m, i)).join("")
+      : `<div style="grid-column:1/-1;padding:34px;text-align:center;color:var(--text-tertiary);">暂无收藏内容，在详情或播放页点书签图标即可收藏</div>`;
+    bindPosterClicks(grid);
+  }
+
+  function renderSearch() {
+    const q = document.getElementById("searchInput").value.trim();
+    document.getElementById("btnClearSearch").style.display = q ? "flex" : "none";
+    document.getElementById("recentSearchSection").style.display = q ? "none" : "block";
+    const grid = document.getElementById("searchGrid");
+    if (!q) {
+      grid.innerHTML = "";
+      return;
+    }
+    const list = MOVIES.filter(m => {
+      const matchSrc = state.searchSourceFilter === "全部" || m.source === state.searchSourceFilter;
+      return matchSrc && (m.title.includes(q) || m.cat.includes(q) || m.region.includes(q));
+    });
+    grid.innerHTML = list.length
+      ? list.map((m, i) => posterHTML(m, i)).join("")
+      : `<div style="grid-column:1/-1;padding:30px;text-align:center;color:var(--text-tertiary);">未找到相关影视</div>`;
+    bindPosterClicks(grid);
+  }
+
+  function renderDrawers() {
+    const sList = document.getElementById("sourceDrawerList");
+    sList.innerHTML = SOURCES.map((s, i) => `
+      <div class="drawer-item pressable ${i === state.activeSourceIdx ? "active" : ""}" data-sidx="${i}" style="transition-delay:${i * 28}ms">
+        <div>
+          <div class="drawer-item-title">${s.name}</div>
+          <div class="drawer-item-meta">${s.type}</div>
+        </div>
+        <span class="tabular" style="font-size:10.5px;color:var(--ok);font-weight:700;">${s.latency}</span>
+      </div>`).join("");
+    sList.querySelectorAll(".drawer-item").forEach(el => {
+      el.addEventListener("click", () => {
+        state.activeSourceIdx = Number(el.dataset.sidx);
+        document.getElementById("activeSourceLabel").textContent = SOURCES[state.activeSourceIdx].name;
+        closeDrawers();
+        spinBrandDot();
+        renderDrawers();
+        renderCatalog();
+        showToast(`片源：${SOURCES[state.activeSourceIdx].name}`);
+      });
+    });
+
+    const cList = document.getElementById("categoryDrawerList");
+    cList.innerHTML = CATEGORIES.map((c, i) => `
+      <div class="drawer-item pressable ${c === state.activeCategory ? "active" : ""}" data-cat="${c}" style="transition-delay:${i * 28}ms">
+        <div class="drawer-item-title">${c}</div>
+        ${c === state.activeCategory ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 13l4 4L19 7"/></svg>` : ""}
+      </div>`).join("");
+    cList.querySelectorAll(".drawer-item").forEach(el => {
+      el.addEventListener("click", () => {
+        state.activeCategory = el.dataset.cat;
+        closeDrawers();
+        renderDrawers();
+        renderCatalog();
+        showToast(`栏目：${state.activeCategory}`);
+      });
+    });
+  }
+
+  function openLeftDrawer() {
+    closeDrawers();
+    phoneScreen.classList.add("drawer-left-open");
+    logEvent("订阅源抽屉", "右滑触发左侧订阅源（3D 景深退让 + 阶梯弹入）");
+  }
+  function openRightDrawer() {
+    closeDrawers();
+    phoneScreen.classList.add("drawer-right-open");
+    logEvent("栏目抽屉", "左滑/点4宫格触发右侧源内栏目（3D 景深退让）");
+  }
+  function closeDrawers() {
+    phoneScreen.classList.remove("drawer-left-open", "drawer-right-open");
+  }
+  function spinBrandDot() {
+    const b = document.getElementById("btnEDot");
+    b.classList.remove("spin-once");
+    void b.offsetWidth;
+    b.classList.add("spin-once");
+  }
+
+  document.getElementById("btnEDot").addEventListener("click", openLeftDrawer);
+  document.getElementById("btnSourcePill").addEventListener("click", openLeftDrawer);
+  document.getElementById("btnGridView").addEventListener("click", openRightDrawer);
+  document.getElementById("btnCategoryPill").addEventListener("click", openRightDrawer);
+  document.getElementById("btnCloseLeft").addEventListener("click", closeDrawers);
+  document.getElementById("btnCloseRight").addEventListener("click", closeDrawers);
+  document.getElementById("drawerScrim").addEventListener("click", closeDrawers);
+  document.getElementById("btnFuck").addEventListener("click", () => {
+    populateDetail(MOVIES[0]);
+    openPlayerFromHero(MOVIES[0], document.getElementById("btnFuck"));
+  });
+
+  let swX = 0, swY = 0, swActive = false;
+  phoneScreen.addEventListener("pointerdown", e => {
+    if (state.activeTab !== 0) return;
+    if (e.target.closest("#miniPlayer")) return;
+    if (detailView.classList.contains("open") || playerView.classList.contains("open")) return;
+    const rect = phoneScreen.getBoundingClientRect();
+    if (e.clientX - rect.left < 24) return;
+    swX = e.clientX;
+    swY = e.clientY;
+    swActive = true;
+  });
+  phoneScreen.addEventListener("pointerup", e => {
+    if (!swActive) return;
+    swActive = false;
+    const dx = e.clientX - swX;
+    const dy = Math.abs(e.clientY - swY);
+    if (dy > 44 || Math.abs(dx) < 50) return;
+    if (dx > 0) openLeftDrawer();
+    else openRightDrawer();
+  });
+
+  function setSharedFlyerContent(movie) {
+    sharedHeroFlyer.innerHTML = `
+      <div class="poster-grad" style="background:${movie.grad}"></div>
+      <div class="poster-monogram">
+        <span class="big-kanji">${movie.kanji}</span>
+        <span class="en-sub">${movie.en}</span>
+      </div>`;
+  }
+
+  function populateDetail(movie) {
+    state.currentMovie = movie;
+    document.getElementById("detailTopTitle").textContent = movie.title;
+    document.getElementById("detailHeroBg").style.background = movie.grad;
+    document.getElementById("detailHeroMono").innerHTML = `<span class="big-kanji">${movie.kanji}</span><span class="en-sub">${movie.en}</span>`;
+    document.getElementById("detailTitle").textContent = movie.title;
+    document.getElementById("detailEn").textContent = movie.en;
+    document.getElementById("detailMetaRow").innerHTML = `
+      <span class="tabular" style="color:#FBBF24;font-weight:700;font-size:13px;">${movie.rating.toFixed(1)} 分</span>
+      <span>${movie.year} · ${movie.region} · ${movie.cat} · ${movie.tag}</span>`;
+    document.getElementById("detailSpecsRow").innerHTML =
+      movie.specs.map(s => `<span class="spec-tag">${s}</span>`).join("") +
+      `<span class="genre-tag">${movie.source}</span>`;
+    syncBookmarkUI();
+    renderEpisodeGrid("detailEpGrid", false);
+  }
+
+  function openDetailWithSharedHero(movie, sourceEl) {
+    closeDrawers();
+    populateDetail(movie);
+    state.lastSourcePosterEl = sourceEl;
+
+    const sRect = phoneScreen.getBoundingClientRect();
+    const srcRect = sourceEl ? sourceEl.getBoundingClientRect() : null;
+
+    detailView.classList.add("open");
+    detailView.classList.remove("settled");
+
+    if (!state.motionOn || !srcRect || srcRect.width < 10) {
+      detailView.classList.add("settled");
+      return;
+    }
+
+    const dstRect = detailHeroCard.getBoundingClientRect();
+    const fromL = srcRect.left - sRect.left;
+    const fromT = srcRect.top - sRect.top;
+    const toL = dstRect.left - sRect.left;
+    const toT = dstRect.top - sRect.top;
+
+    const cardParent = sourceEl.closest(".poster-card");
+    if (cardParent) cardParent.classList.add("hero-hidden");
+    detailHeroCard.classList.add("flying-hidden");
+    detailView.style.opacity = "0";
+
+    setSharedFlyerContent(movie);
+    sharedHeroFlyer.style.display = "block";
+
+    detailView.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: dur(240),
+      easing: "ease-out",
+      fill: "forwards"
+    });
+
+    const flight = sharedHeroFlyer.animate([
+      { left: `${fromL}px`, top: `${fromT}px`, width: `${srcRect.width}px`, height: `${srcRect.height}px`, borderRadius: "10px" },
+      { left: `${toL}px`, top: `${toT}px`, width: `${dstRect.width}px`, height: `${dstRect.height}px`, borderRadius: "12px" }
+    ], {
+      duration: dur(390),
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards"
+    });
+
+    setTimeout(() => detailView.classList.add("settled"), dur(170));
+
+    flight.onfinish = () => {
+      detailHeroCard.classList.remove("flying-hidden");
+      sharedHeroFlyer.style.display = "none";
+      flight.cancel();
+      detailView.style.opacity = "1";
+      detailView.getAnimations().forEach(a => a.cancel());
+      if (cardParent) cardParent.classList.remove("hero-hidden");
+    };
+
+    logEvent("共享元素①", `海报墙「${movie.title}」→ 详情 16:9 头图平滑直放大`);
+  }
+
+  function closeDetailWithSharedHero() {
+    const sRect = phoneScreen.getBoundingClientRect();
+    const srcEl = state.lastSourcePosterEl;
+    if (!state.motionOn || !srcEl || !document.body.contains(srcEl)) {
+      detailView.classList.remove("open", "settled");
+      return;
+    }
+
+    const fromRect = detailHeroCard.getBoundingClientRect();
+    const toRect = srcEl.getBoundingClientRect();
+    const cardParent = srcEl.closest(".poster-card");
+    if (cardParent) cardParent.classList.add("hero-hidden");
+
+    setSharedFlyerContent(state.currentMovie);
+    sharedHeroFlyer.style.display = "block";
+    detailHeroCard.classList.add("flying-hidden");
+
+    const fadeOut = detailView.animate([{ opacity: 1 }, { opacity: 0 }], {
+      duration: dur(220), easing: "ease-out", fill: "forwards"
+    });
+
+    const backFlight = sharedHeroFlyer.animate([
+      { left: `${fromRect.left - sRect.left}px`, top: `${fromRect.top - sRect.top}px`, width: `${fromRect.width}px`, height: `${fromRect.height}px`, borderRadius: "12px" },
+      { left: `${toRect.left - sRect.left}px`, top: `${toRect.top - sRect.top}px`, width: `${toRect.width}px`, height: `${toRect.height}px`, borderRadius: "10px" }
+    ], {
+      duration: dur(340),
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards"
+    });
+
+    backFlight.onfinish = () => {
+      detailView.classList.remove("open", "settled");
+      detailHeroCard.classList.remove("flying-hidden");
+      detailView.style.opacity = "1";
+      fadeOut.cancel();
+      sharedHeroFlyer.style.display = "none";
+      backFlight.cancel();
+      if (cardParent) cardParent.classList.remove("hero-hidden");
+    };
+    logEvent("共享元素①", `详情 16:9 头图精准飞回原海报位`);
+  }
+
+  document.getElementById("btnDetailBack").addEventListener("click", closeDetailWithSharedHero);
+  document.getElementById("homeHeroBanner").addEventListener("click", e => {
+    openDetailWithSharedHero(MOVIES[0], e.currentTarget);
+  });
+
+  function updatePlayerTitles() {
+    document.getElementById("playerTitleText").textContent = `${state.currentMovie.title} · 第${state.currentEp}集`;
+    document.getElementById("miniTitleText").textContent = `${state.currentMovie.title} · ${String(state.currentEp).padStart(2, "0")}`;
+    document.getElementById("playerVisual").style.background = state.currentMovie.grad;
+    document.getElementById("miniVisual").style.background = state.currentMovie.grad;
+  }
+
+  function openPlayerFromHero(movie, customOriginEl) {
+    state.currentMovie = movie;
+    updatePlayerTitles();
+    syncBookmarkUI();
+    renderEpisodeGrid("playerEpGrid", true);
+    if (state.miniOpen) closeMiniPlayer(false);
+
+    const sRect = phoneScreen.getBoundingClientRect();
+    const originEl = customOriginEl || (detailView.classList.contains("open") ? detailHeroCard : null);
+    const fromRect = originEl ? originEl.getBoundingClientRect() : null;
+
+    playerView.classList.add("open");
+    playerView.classList.remove("settled");
+
+    if (!state.motionOn || !fromRect || fromRect.width < 10) {
+      playerView.classList.add("settled");
+      return;
+    }
+
+    const toRect = playerStage.getBoundingClientRect();
+    playerStage.classList.add("flying-hidden");
+    if (originEl === detailHeroCard) detailHeroCard.classList.add("flying-hidden");
+    playerView.style.opacity = "0";
+
+    setSharedFlyerContent(movie);
+    sharedHeroFlyer.style.display = "block";
+
+    playerView.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: dur(240), easing: "ease-out", fill: "forwards"
+    });
+
+    const flight = sharedHeroFlyer.animate([
+      { left: `${fromRect.left - sRect.left}px`, top: `${fromRect.top - sRect.top}px`, width: `${fromRect.width}px`, height: `${fromRect.height}px`, borderRadius: "12px" },
+      { left: `${toRect.left - sRect.left}px`, top: `${toRect.top - sRect.top}px`, width: `${toRect.width}px`, height: `${toRect.height}px`, borderRadius: "0px" }
+    ], {
+      duration: dur(380),
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards"
+    });
+
+    setTimeout(() => playerView.classList.add("settled"), dur(170));
+
+    flight.onfinish = () => {
+      playerStage.classList.remove("flying-hidden");
+      detailHeroCard.classList.remove("flying-hidden");
+      sharedHeroFlyer.style.display = "none";
+      flight.cancel();
+      playerView.style.opacity = "1";
+      playerView.getAnimations().forEach(a => a.cancel());
+    };
+
+    logEvent("共享元素②", `详情 16:9 头图 → 播放页 16:9 银幕平滑直连`);
+  }
+
+  function closePlayerBackToHero() {
+    const sRect = phoneScreen.getBoundingClientRect();
+    const backToDetail = detailView.classList.contains("open");
+    if (!state.motionOn || !backToDetail) {
+      playerView.classList.remove("open", "settled");
+      return;
+    }
+
+    const fromRect = playerStage.getBoundingClientRect();
+    const toRect = detailHeroCard.getBoundingClientRect();
+
+    setSharedFlyerContent(state.currentMovie);
+    sharedHeroFlyer.style.display = "block";
+    playerStage.classList.add("flying-hidden");
+    detailHeroCard.classList.add("flying-hidden");
+
+    const fadeOut = playerView.animate([{ opacity: 1 }, { opacity: 0 }], {
+      duration: dur(220), easing: "ease-out", fill: "forwards"
+    });
+
+    const flight = sharedHeroFlyer.animate([
+      { left: `${fromRect.left - sRect.left}px`, top: `${fromRect.top - sRect.top}px`, width: `${fromRect.width}px`, height: `${fromRect.height}px`, borderRadius: "0px" },
+      { left: `${toRect.left - sRect.left}px`, top: `${toRect.top - sRect.top}px`, width: `${toRect.width}px`, height: `${toRect.height}px`, borderRadius: "12px" }
+    ], {
+      duration: dur(340),
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards"
+    });
+
+    flight.onfinish = () => {
+      playerView.classList.remove("open", "settled");
+      playerStage.classList.remove("flying-hidden");
+      detailHeroCard.classList.remove("flying-hidden");
+      playerView.style.opacity = "1";
+      fadeOut.cancel();
+      sharedHeroFlyer.style.display = "none";
+      flight.cancel();
+    };
+    logEvent("共享元素②", `播放银幕精准飞回详情 16:9 头图槽位`);
+  }
+
+  document.getElementById("btnStartPlay").addEventListener("click", () => {
+    openPlayerFromHero(state.currentMovie, detailHeroCard);
+  });
+  document.getElementById("btnPlayerBack").addEventListener("click", closePlayerBackToHero);
+  playerStage.addEventListener("click", e => {
+    if (e.target.closest("button")) return;
+    playerStage.classList.toggle("osd-hidden");
+  });
+
+  function syncBookmarkUI() {
+    const faved = state.favIds.has(state.currentMovie.id);
+    const dBtn = document.getElementById("btnDetailBookmark");
+    const dSvg = document.getElementById("detailBookmarkSvg");
+    const pBtn = document.getElementById("btnPlayerBookmark");
+    const pSvg = document.getElementById("playerBookmarkSvg");
+
+    dBtn.classList.toggle("faved", faved);
+    dSvg.setAttribute("fill", faved ? "currentColor" : "none");
+    pBtn.classList.toggle("faved", faved);
+    pSvg.setAttribute("fill", faved ? "currentColor" : "none");
+  }
+
+  function emitSparks(btn) {
+    if (!state.motionOn) return;
+    for (let i = 0; i < 6; i++) {
+      const dot = document.createElement("span");
+      dot.className = "spark-dot";
+      dot.style.left = "50%";
+      dot.style.top = "50%";
+      btn.appendChild(dot);
+      const a = (Math.PI * 2 * i) / 6;
+      const dist = 22 + Math.random() * 8;
+      dot.animate([
+        { transform: "translate(-50%,-50%) scale(1)", opacity: 1 },
+        { transform: `translate(calc(-50% + ${Math.cos(a) * dist}px), calc(-50% + ${Math.sin(a) * dist}px)) scale(0)`, opacity: 0 }
+      ], { duration: dur(380), easing: "cubic-bezier(0.22, 1, 0.36, 1)" }).onfinish = () => dot.remove();
+    }
+  }
+
+  function toggleBookmark(originBtn) {
+    const id = state.currentMovie.id;
+    if (state.favIds.has(id)) {
+      state.favIds.delete(id);
+      showToast("已取消书签收藏");
+    } else {
+      state.favIds.add(id);
+      emitSparks(originBtn);
+      showToast("已加入书签收藏");
+    }
+    syncBookmarkUI();
+    if (originBtn.parentElement === document.getElementById("detailActionBar")) {
+      nudgeSiblings(document.getElementById("detailActionBar"), originBtn, "button");
+    }
+    logEvent("书签收藏", `Bookmark 状态切换（与详情/播放/收藏页图标完全统一）`);
+  }
+
+  document.getElementById("btnDetailBookmark").addEventListener("click", e => toggleBookmark(e.currentTarget));
+  document.getElementById("btnPlayerBookmark").addEventListener("click", e => toggleBookmark(e.currentTarget));
+  document.getElementById("btnDetailRoute").addEventListener("click", e => {
+    nudgeSiblings(document.getElementById("detailActionBar"), e.currentTarget, "button");
+    openPlayerContextSheet();
+  });
+  document.getElementById("synopsisCard").addEventListener("click", e => {
+    e.currentTarget.classList.toggle("expanded");
+    document.getElementById("synopsisToggle").textContent = e.currentTarget.classList.contains("expanded") ? "收起简介" : "展开简介";
+  });
+
+  function renderEpisodeGrid(id, insidePlayer) {
+    const grid = document.getElementById(id);
+    const eps = [1, 2, 3, 4, 5, 6, 7, 8];
+    if (!state.epAsc) eps.reverse();
+    grid.innerHTML = eps.map(ep => {
+      const act = ep === state.currentEp;
+      return `<button class="ep-btn pressable ${act ? "active" : ""}" data-ep="${ep}">
+        ${act ? `<span class="eq-bars"><i></i><i></i><i></i></span>` : ""}
+        <span>${String(ep).padStart(2, "0")}</span>
+      </button>`;
+    }).join("");
+    grid.querySelectorAll(".ep-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.currentEp = Number(btn.dataset.ep);
+        nudgeSiblings(grid, btn, ".ep-btn");
+        renderEpisodeGrid("detailEpGrid", false);
+        renderEpisodeGrid("playerEpGrid", true);
+        updatePlayerTitles();
+        if (!insidePlayer) openPlayerFromHero(state.currentMovie, detailHeroCard);
+        else showToast(`切换至第 ${state.currentEp} 集`);
+      });
+    });
+  }
+  document.getElementById("btnSortEp").addEventListener("click", e => {
+    state.epAsc = !state.epAsc;
+    e.currentTarget.textContent = state.epAsc ? "正序" : "倒序";
+    renderEpisodeGrid("detailEpGrid", false);
+  });
+
+  function togglePlayPause() {
+    state.isPlaying = !state.isPlaying;
+    const pauseSvg = `<rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/>`;
+    const playSvg = `<path d="M7 5l13 7-13 7V5z"/>`;
+    document.getElementById("iconPlayerState").innerHTML = state.isPlaying ? pauseSvg : playSvg;
+    document.getElementById("iconMiniPlay").innerHTML = state.isPlaying ? pauseSvg : playSvg;
+    document.getElementById("playerVisual").classList.toggle("paused", !state.isPlaying);
+    document.getElementById("miniVisual").classList.toggle("paused", !state.isPlaying);
+  }
+  document.getElementById("btnPlayerPlayToggle").addEventListener("click", togglePlayPause);
+
+  function minimizeToThumbPip() {
+    const stageRect = playerStage.getBoundingClientRect();
+    const sRect = phoneScreen.getBoundingClientRect();
+    const target = state.miniPos || { x: phoneScreen.clientWidth - 224 - 12, y: phoneScreen.clientHeight - 160 - 70 };
+
+    playerView.classList.remove("open", "settled");
+    detailView.classList.remove("open", "settled");
+
+    miniPlayer.classList.add("active");
+    miniPlayer.style.left = `${target.x}px`;
+    miniPlayer.style.top = `${target.y}px`;
+    state.miniOpen = true;
+    state.miniPos = target;
+
+    if (state.motionOn && stageRect.width > 0) {
+      miniPlayer.animate([
+        { left: `${stageRect.left - sRect.left}px`, top: `${stageRect.top - sRect.top}px`, width: `${stageRect.width}px`, opacity: 0.9 },
+        { left: `${target.x}px`, top: `${target.y}px`, width: "224px", opacity: 1 }
+      ], { duration: dur(360), easing: "cubic-bezier(0.22, 1.12, 0.36, 1)" });
+    }
+    showToast("已缩至右下拇指小窗，可拖曳或继续挑片");
+  }
+
+  function closeMiniPlayer(animate = true) {
+    if (!state.miniOpen) return;
+    state.miniOpen = false;
+    if (animate && state.motionOn) {
+      miniPlayer.animate([
+        { transform: "translateY(0) scale(1)", opacity: 1 },
+        { transform: "translateY(26px) scale(0.85)", opacity: 0 }
+      ], { duration: dur(200), easing: "ease-in" }).onfinish = () => miniPlayer.classList.remove("active");
+    } else {
+      miniPlayer.classList.remove("active");
+    }
+  }
+
+  document.getElementById("btnPlayerPip").addEventListener("click", minimizeToThumbPip);
+  document.getElementById("btnPlayerToPip").addEventListener("click", minimizeToThumbPip);
+  document.getElementById("btnMiniPlay").addEventListener("click", togglePlayPause);
+  document.getElementById("btnMiniNext").addEventListener("click", () => {
+    state.currentEp = (state.currentEp % 8) + 1;
+    updatePlayerTitles();
+    showToast(`小窗下一集：第 ${state.currentEp} 集`);
+  });
+  document.getElementById("btnMiniExpand").addEventListener("click", () => openPlayerFromHero(state.currentMovie, miniPlayer));
+  document.getElementById("btnMiniClose").addEventListener("click", () => closeMiniPlayer(true));
+
+  let draggingMini = false, dOffX = 0, dOffY = 0;
+  document.getElementById("miniDragArea").addEventListener("pointerdown", e => {
+    draggingMini = true;
+    miniPlayer.classList.remove("snapping");
+    const r = miniPlayer.getBoundingClientRect();
+    dOffX = e.clientX - r.left;
+    dOffY = e.clientY - r.top;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  });
+  document.getElementById("miniDragArea").addEventListener("pointermove", e => {
+    if (!draggingMini) return;
+    const sRect = phoneScreen.getBoundingClientRect();
+    const nx = Math.max(8, Math.min(sRect.width - miniPlayer.offsetWidth - 8, e.clientX - sRect.left - dOffX));
+    const ny = Math.max(38, Math.min(sRect.height - miniPlayer.offsetHeight - 68, e.clientY - sRect.top - dOffY));
+    miniPlayer.style.left = `${nx}px`;
+    miniPlayer.style.top = `${ny}px`;
+  });
+  document.getElementById("miniDragArea").addEventListener("pointerup", () => {
+    if (!draggingMini) return;
+    draggingMini = false;
+    const sw = phoneScreen.clientWidth, sh = phoneScreen.clientHeight;
+    const mw = miniPlayer.offsetWidth, mh = miniPlayer.offsetHeight;
+    const cx = parseFloat(miniPlayer.style.left) || 0, cy = parseFloat(miniPlayer.style.top) || 0;
+    const sx = cx + mw / 2 < sw / 2 ? 12 : sw - mw - 12;
+    const sy = cy + mh / 2 < sh / 2 ? 44 : sh - mh - 70;
+    miniPlayer.classList.add("snapping");
+    miniPlayer.style.left = `${sx}px`;
+    miniPlayer.style.top = `${sy}px`;
+    state.miniPos = { x: sx, y: sy };
+  });
+
+  function openCatalogFilterSheet() {
+    document.getElementById("sheetTitle").textContent = "排序与画质筛选";
+    document.getElementById("sheetMeta").textContent = `当前匹配 ${getFilteredMovies().length} 部`;
+    const body = document.getElementById("sheetBody");
+    body.innerHTML = `
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:7px;">排序方式（V1SortMode）</div>
+        <div class="flat-chip-row" id="sheetSortRow">
+          ${["热度", "最新", "评分"].map(s => `<button class="source-filter-pill pressable ${state.sortMode === s ? "active" : ""}" data-sort="${s}">${s}</button>`).join("")}
+        </div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:7px;">画质过滤（V1QualityFilter）</div>
+        <div class="flat-chip-row" id="sheetQualRow">
+          <button class="source-filter-pill pressable ${!state.only4k ? "active" : ""}" data-q="0">全部画质</button>
+          <button class="source-filter-pill pressable ${state.only4k ? "active" : ""}" data-q="1">仅看 4K</button>
+        </div>
+      </div>`;
+    phoneScreen.classList.add("sheet-open");
+
+    body.querySelectorAll("[data-sort]").forEach(b => b.addEventListener("click", () => {
+      state.sortMode = b.dataset.sort;
+      body.querySelectorAll("[data-sort]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      nudgeSiblings(document.getElementById("sheetSortRow"), b, "button");
+      renderCatalog();
+      document.getElementById("sheetMeta").textContent = `当前匹配 ${getFilteredMovies().length} 部`;
+    }));
+    body.querySelectorAll("[data-q]").forEach(b => b.addEventListener("click", () => {
+      state.only4k = b.dataset.q === "1";
+      body.querySelectorAll("[data-q]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      renderCatalog();
+      document.getElementById("sheetMeta").textContent = `当前匹配 ${getFilteredMovies().length} 部`;
+    }));
+  }
+
+  function openPlayerContextSheet() {
+    document.getElementById("sheetTitle").textContent = "线路与播放设置";
+    document.getElementById("sheetMeta").textContent = "ContextDrawerSheet";
+    const body = document.getElementById("sheetBody");
+    body.innerHTML = `
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:7px;">可用线路</div>
+        <div class="flat-chip-row">
+          <button class="source-filter-pill active pressable">专线 4K · 38ms</button>
+          <button class="source-filter-pill pressable">AList 原画</button>
+          <button class="source-filter-pill pressable">TVBox 备用</button>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:7px;">倍速播放</div>
+        <div class="flat-chip-row">
+          ${["0.75×", "1.0×", "1.25×", "1.5×", "2.0×"].map(sp => `<button class="source-filter-pill pressable ${sp === "1.0×" ? "active" : ""}">${sp}</button>`).join("")}
+        </div>
+      </div>`;
+    phoneScreen.classList.add("sheet-open");
+    body.querySelectorAll(".source-filter-pill").forEach(b => b.addEventListener("click", () => {
+      b.parentElement.querySelectorAll(".source-filter-pill").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      showToast(`已选：${b.textContent}`);
+    }));
+  }
+
+  document.getElementById("btnTuneFilter").addEventListener("click", openCatalogFilterSheet);
+  document.getElementById("btnPlayerSettings").addEventListener("click", openPlayerContextSheet);
+  document.getElementById("btnPlayerOpenDrawer").addEventListener("click", openPlayerContextSheet);
+  document.getElementById("sheetScrim").addEventListener("click", () => phoneScreen.classList.remove("sheet-open"));
+
+  document.getElementById("searchInput").addEventListener("input", renderSearch);
+  document.getElementById("btnClearSearch").addEventListener("click", () => {
+    document.getElementById("searchInput").value = "";
+    renderSearch();
+  });
+  document.getElementById("searchSourceFilterRow").querySelectorAll(".source-filter-pill").forEach(b => {
+    b.addEventListener("click", () => {
+      state.searchSourceFilter = b.dataset.src;
+      document.getElementById("searchSourceFilterRow").querySelectorAll(".source-filter-pill").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      nudgeSiblings(document.getElementById("searchSourceFilterRow"), b, "button");
+      renderSearch();
+    });
+  });
+  document.getElementById("recentPills").querySelectorAll(".source-filter-pill").forEach(b => {
+    b.addEventListener("click", () => {
+      document.getElementById("searchInput").value = b.dataset.term;
+      renderSearch();
+    });
+  });
+  document.getElementById("btnClearRecent").addEventListener("click", () => {
+    document.getElementById("recentPills").innerHTML = `<span style="font-size:12px;color:var(--text-tertiary);">已清空最近搜索</span>`;
+  });
+
+  const segTrack = document.getElementById("settingsSegTrack");
+  segTrack.querySelectorAll(".seg-tab-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.seg);
+      segTrack.classList.toggle("right-active", idx === 1);
+      segTrack.querySelectorAll(".seg-tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      document.getElementById("settingsSourcesPane").style.display = idx === 0 ? "block" : "none";
+      document.getElementById("settingsGeneralPane").style.display = idx === 1 ? "block" : "none";
+    });
+  });
+  document.getElementById("settingsSourceList").innerHTML = SOURCES.map(s => `
+    <div class="settings-row">
+      <div>
+        <div class="settings-row-title">${s.name}</div>
+        <div class="settings-row-sub">${s.type} · ${s.latency}</div>
+      </div>
+      <div class="switch-btn on" onclick="this.classList.toggle('on')"></div>
+    </div>`).join("");
+
+  function renderHistory() {
+    document.getElementById("historyCountText").textContent = state.history.length;
+    const wrap = document.getElementById("historyList");
+    if (!state.history.length) {
+      wrap.innerHTML = `<div style="padding:36px;text-align:center;color:var(--text-tertiary);">暂无观看历史</div>`;
+      return;
+    }
+    wrap.innerHTML = state.history.map(h => {
+      const m = MOVIES.find(x => x.id === h.id) || MOVIES[0];
+      return `
+        <div class="history-item-wrap" data-hid="${h.id}">
+          <div class="history-card">
+            <div class="history-thumb-169" style="background:${m.grad}">
+              <div style="position:absolute;inset:0;background:rgba(0,0,0,0.28);display:flex;align-items:center;justify-content:center;color:#fff;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l11 7-11 7V5z"/></svg>
+              </div>
+              <div style="position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,0.25);">
+                <div style="height:100%;width:${Math.round(h.pct * 100)}%;background:var(--accent);"></div>
+              </div>
+            </div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.title}</div>
+              <div class="tabular" style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">第 ${h.ep} 集 · 已看 ${h.watched}</div>
+              <div style="font-size:10.5px;color:var(--text-tertiary);margin-top:1px;">${h.rel}</div>
+            </div>
+            <button class="plain-icon-btn pressable btn-del-h" data-id="${h.id}" style="width:32px;height:32px;color:var(--text-tertiary);">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>`;
+    }).join("");
+    wrap.querySelectorAll(".btn-del-h").forEach(b => b.addEventListener("click", () => {
+      const id = b.dataset.id;
+      const row = wrap.querySelector(`.history-item-wrap[data-hid="${id}"]`);
+      row.classList.add("removing");
+      setTimeout(() => {
+        state.history = state.history.filter(x => x.id !== id);
+        renderHistory();
+      }, dur(260));
+    }));
+  }
+  document.getElementById("btnFavOpenHistory").addEventListener("click", () => { renderHistory(); phoneScreen.classList.add("history-open"); });
+  document.getElementById("btnHistoryBack").addEventListener("click", () => phoneScreen.classList.remove("history-open"));
+  document.getElementById("btnClearHistory").addEventListener("click", () => { state.history = []; renderHistory(); showToast("已清空历史"); });
+
+  function setUpdateAvailable(avail) {
+    state.hasUpdate = avail;
+    document.getElementById("navUpdateDot").classList.toggle("cleared", !avail);
+    const badge = document.getElementById("settingsUpdateBadge");
+    const sub = document.getElementById("settingsVersionSub");
+    badge.textContent = avail ? "发现 v2.8.0" : "已是最新 v2.8.0";
+    badge.classList.toggle("up-to-date", !avail);
+    sub.textContent = avail ? "当前版本 v2.7.5 (257)" : "当前版本 v2.8.0 (258) · 已最新";
+  }
+  function openUpdateDialog() {
+    document.getElementById("dialogProgress").classList.remove("show");
+    document.getElementById("dialogProgressBar").style.width = "0%";
+    const btn = document.getElementById("btnDialogConfirm");
+    btn.disabled = false;
+    btn.textContent = "立即更新";
+    document.getElementById("dialogBackdrop").classList.add("open");
+  }
+  document.getElementById("rowCheckUpdate").addEventListener("click", openUpdateDialog);
+  document.getElementById("btnDialogCancel").addEventListener("click", () => {
+    document.getElementById("dialogBackdrop").classList.remove("open");
+    showToast("已保留设置红点提醒");
+  });
+  document.getElementById("btnDialogConfirm").addEventListener("click", () => {
+    const btn = document.getElementById("btnDialogConfirm");
+    btn.disabled = true;
+    btn.textContent = "下载中…";
+    document.getElementById("dialogProgress").classList.add("show");
+    setTimeout(() => (document.getElementById("dialogProgressBar").style.width = "55%"), 120);
+    setTimeout(() => (document.getElementById("dialogProgressBar").style.width = "100%"), 520);
+    setTimeout(() => {
+      document.getElementById("dialogBackdrop").classList.remove("open");
+      setUpdateAvailable(false);
+      showToast("升级完成，小红点已清除");
+    }, 920);
+  });
+
+  function syncControls() {
+    root.setAttribute("data-motion", state.motionOn ? "on" : "off");
+    root.setAttribute("data-theme", state.theme);
+    document.getElementById("swMotion").classList.toggle("on", state.motionOn);
+    document.getElementById("themeRowLabel").textContent = state.theme === "dark" ? "深色极夜模式" : "浅色纸墨模式";
+    const mBtn = document.getElementById("insToggleMotion");
+    mBtn.textContent = state.motionOn ? "动效皮肤：已开启" : "动效皮肤：已关闭";
+    mBtn.classList.toggle("active", state.motionOn);
+    document.getElementById("insToggleTheme").textContent = state.theme === "dark" ? "主题：极夜深色" : "主题：纸墨浅色";
+  }
+  document.getElementById("rowMotionSkin").addEventListener("click", () => { state.motionOn = !state.motionOn; syncControls(); });
+  document.getElementById("insToggleMotion").addEventListener("click", () => { state.motionOn = !state.motionOn; syncControls(); });
+  document.getElementById("rowToggleTheme").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; syncControls(); });
+  document.getElementById("insToggleTheme").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; syncControls(); });
+  document.getElementById("rowMultiRange").addEventListener("click", () => document.getElementById("swMultiRange").classList.toggle("on"));
+  document.getElementById("rowRestoreSources").addEventListener("click", () => showToast("已恢复内置 5 个片源"));
+  document.getElementById("rowClearCache").addEventListener("click", () => showToast("本地缓存已清空"));
+
+  document.getElementById("speedControls").querySelectorAll(".seg-btn").forEach(b => {
+    b.addEventListener("click", () => {
+      document.getElementById("speedControls").querySelectorAll(".seg-btn").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.speed = Number(b.dataset.speed);
+      root.style.setProperty("--speed", state.speed);
+    });
+  });
+
+  document.getElementById("trigNav").addEventListener("click", () => {
+    closeDrawers();
+    playerView.classList.remove("open", "settled");
+    detailView.classList.remove("open", "settled");
+    switchTab((state.activeTab + 1) % 4);
+  });
+  document.getElementById("trigLeftDrawer").addEventListener("click", () => { switchTab(0); setTimeout(openLeftDrawer, 100); });
+  document.getElementById("trigRightDrawer").addEventListener("click", () => { switchTab(0); setTimeout(openRightDrawer, 100); });
+  document.getElementById("trigWallToDetail").addEventListener("click", () => {
+    switchTab(0); closeDrawers();
+    setTimeout(() => {
+      const art = document.querySelector("#catalogGrid .poster-art");
+      openDetailWithSharedHero(MOVIES[0], art);
+    }, 120);
+  });
+  document.getElementById("trigDetailToPlayer").addEventListener("click", () => {
+    if (!detailView.classList.contains("open")) {
+      const art = document.querySelector("#catalogGrid .poster-art");
+      openDetailWithSharedHero(MOVIES[0], art);
+      setTimeout(() => openPlayerFromHero(MOVIES[0], detailHeroCard), dur(430));
+    } else {
+      openPlayerFromHero(state.currentMovie, detailHeroCard);
+    }
+  });
+  document.getElementById("trigMiniPip").addEventListener("click", () => {
+    if (!playerView.classList.contains("open")) {
+      populateDetail(state.currentMovie);
+      openPlayerFromHero(state.currentMovie, document.getElementById("btnFuck"));
+      setTimeout(minimizeToThumbPip, dur(420));
+    } else {
+      minimizeToThumbPip();
+    }
+  });
+  document.getElementById("trigUpdate").addEventListener("click", () => {
+    setUpdateAvailable(true);
+    switchTab(3);
+    setTimeout(openUpdateDialog, dur(320));
+  });
+  document.getElementById("trigBookmark").addEventListener("click", () => {
+    if (!detailView.classList.contains("open")) {
+      const art = document.querySelector("#catalogGrid .poster-art");
+      openDetailWithSharedHero(MOVIES[0], art);
+      setTimeout(() => toggleBookmark(document.getElementById("btnDetailBookmark")), dur(440));
+    } else {
+      toggleBookmark(document.getElementById("btnDetailBookmark"));
+    }
+  });
+  document.getElementById("btnClearLog").addEventListener("click", () => { telemetryLog.innerHTML = ""; });
+
+  renderDrawers();
+  renderCatalog();
+  setUpdateAvailable(true);
+  syncControls();
+  requestAnimationFrame(() => placeTopRailImmediate(0));
+  window.addEventListener("resize", () => placeTopRailImmediate(state.activeTab));
+
+  setInterval(() => {
+    if (!state.isPlaying) return;
+    state.progress = state.progress >= 99 ? 12 : state.progress + 0.4;
+    document.getElementById("playerProgressFill").style.width = `${state.progress}%`;
+    document.getElementById("miniProgressFill").style.width = `${state.progress}%`;
+  }, 600);
+
+  logEvent("初始化", "v3 已 1:1 映射原项目真实组件（Movie / Bookmark / Search / Settings）");
+})();
+</script>
+</body>
+</html>

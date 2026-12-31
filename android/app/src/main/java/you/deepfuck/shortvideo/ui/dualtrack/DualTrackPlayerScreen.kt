@@ -941,14 +941,10 @@ internal fun ContextDrawerSheet(
 ) {
     if (mode == null) return
     val colors = LocalDualTrackColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(
+    SkinDampedBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.bgCard,
-        scrimColor = skinSheetScrimColor(),
-        shape = skinModalSheetShape(),
+        allowHalfAnchor = true,
     ) {
         Column(
             modifier = Modifier

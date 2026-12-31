@@ -1051,7 +1051,6 @@ internal fun DualTrackLivePlayerScreen(
 
         // Half-screen Room Picker Sheet
         if (showPickerSheet) {
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
             var pickerFilter by remember { mutableStateOf("") }
             val filtered = remember(rooms, pickerFilter) {
                 val q = pickerFilter.trim().lowercase()
@@ -1060,13 +1059,9 @@ internal fun DualTrackLivePlayerScreen(
                     if ("${r.name} ${r.username} ${r.title}".lowercase().contains(q)) idx to r else null
                 }
             }
-            ModalBottomSheet(
+            SkinDampedBottomSheet(
                 onDismissRequest = { showPickerSheet = false },
-                sheetState = sheetState,
-                containerColor = colors.bgCard,
-                contentColor = colors.textPrimary,
-                scrimColor = skinSheetScrimColor(),
-                shape = skinModalSheetShape(),
+                allowHalfAnchor = true,
             ) {
                 Column(
                     modifier = Modifier

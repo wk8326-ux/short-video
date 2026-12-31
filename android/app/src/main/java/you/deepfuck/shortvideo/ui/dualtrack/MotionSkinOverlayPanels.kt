@@ -100,10 +100,7 @@ internal class MotionOverlayState(
         scope.launch {
             progressAnim.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = skin.expandDurationMs,
-                    easing = FastOutSlowInEasing,
-                ),
+                animationSpec = DualTrackMotion.DrawerSnapSpring,
             )
         }
     }
@@ -112,10 +109,7 @@ internal class MotionOverlayState(
         scope.launch {
             progressAnim.animateTo(
                 targetValue = -1f,
-                animationSpec = tween(
-                    durationMillis = skin.expandDurationMs,
-                    easing = FastOutSlowInEasing,
-                ),
+                animationSpec = DualTrackMotion.DrawerSnapSpring,
             )
         }
     }
@@ -124,18 +118,28 @@ internal class MotionOverlayState(
         scope.launch {
             progressAnim.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(
-                    durationMillis = skin.collapseDurationMs,
-                    easing = FastOutSlowInEasing,
-                ),
+                animationSpec = DualTrackMotion.DrawerSnapSpring,
             )
         }
     }
 
     fun snapByDelta(deltaFraction: Float, allowLeft: Boolean, allowRight: Boolean) {
-        val minVal = if (allowRight) -1f else 0f
-        val maxVal = if (allowLeft) 1f else 0f
-        val target = (progressAnim.value + deltaFraction).coerceIn(minVal, maxVal)
+        val raw = progressAnim.value + deltaFraction
+        val target = when {
+            allowLeft && raw > 1f -> {
+                val excess = (raw - 1f).coerceAtMost(0.45f)
+                1f + kotlin.math.sqrt(excess) * 0.14f
+            }
+            allowRight && raw < -1f -> {
+                val excess = (-1f - raw).coerceAtMost(0.45f)
+                -1f - kotlin.math.sqrt(excess) * 0.14f
+            }
+            else -> {
+                val minVal = if (allowRight) -1f else 0f
+                val maxVal = if (allowLeft) 1f else 0f
+                raw.coerceIn(minVal, maxVal)
+            }
+        }
         scope.launch {
             progressAnim.snapTo(target)
         }
@@ -143,23 +147,20 @@ internal class MotionOverlayState(
 
     fun settle(velocityPxPerSec: Float) {
         val current = progressAnim.value
+        val projected = current + (velocityPxPerSec / 1800f) * 0.35f
         val target = when {
             current > 0f -> {
-                if (velocityPxPerSec > 550f || (velocityPxPerSec > -450f && current >= 0.30f)) 1f else 0f
+                if (current >= 1f || velocityPxPerSec > 520f || (velocityPxPerSec > -420f && projected >= 0.32f)) 1f else 0f
             }
             current < 0f -> {
-                if (velocityPxPerSec < -550f || (velocityPxPerSec < 450f && current <= -0.30f)) -1f else 0f
+                if (current <= -1f || velocityPxPerSec < -520f || (velocityPxPerSec < 420f && projected <= -0.32f)) -1f else 0f
             }
             else -> 0f
         }
-        val isClosing = target == 0f
         scope.launch {
             progressAnim.animateTo(
                 targetValue = target,
-                animationSpec = tween(
-                    durationMillis = if (isClosing) skin.collapseDurationMs else skin.expandDurationMs,
-                    easing = FastOutSlowInEasing,
-                ),
+                animationSpec = DualTrackMotion.DrawerSnapSpring,
             )
         }
     }

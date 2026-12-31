@@ -179,6 +179,7 @@ data class DualTrackUiState(
     val facetLoading: Boolean = false,
     val facetError: String? = null,
     val playerOpen: Boolean = false,
+    val playingDetail: V1MediaDetail? = null,
     val playerState: V1PlayerMachineState = V1PlayerMachineState.PREPARING,
     val playerStatusText: String = "正在解析站点线路...",
     val playerEpisode: Int = 1,
@@ -1286,9 +1287,7 @@ class DualTrackViewModel internal constructor(
         val switchingItem = prevState.detail?.item?.id != item.id
         if (switchingItem) {
             cancelPrewarm()
-            if (prevState.playerOpen) {
-                closePlayer()
-            } else {
+            if (!prevState.playerOpen) {
                 invalidateActivePlaybackSession(stopEngine = false)
             }
         }
@@ -1335,7 +1334,7 @@ class DualTrackViewModel internal constructor(
                         startPositionMs = (autoPlayRecord.positionSec * 1000.0).toLong(),
                         routeId = routeId,
                     )
-                } else {
+                } else if (!mutableState.value.playerOpen) {
                     prewarmPlayback(
                         detail = detail,
                         routeId = routeId,
@@ -1611,6 +1610,7 @@ class DualTrackViewModel internal constructor(
         mutableState.update {
             it.copy(
                 playerOpen = true,
+                playingDetail = detail,
                 selectedRouteId = targetRouteId,
                 playerEpisode = episode.coerceAtLeast(1),
                 playerState = if (isManualSwitch) V1PlayerMachineState.SOURCE_SWITCHING else V1PlayerMachineState.PREPARING,
@@ -1913,6 +1913,7 @@ class DualTrackViewModel internal constructor(
         mutableState.update {
             it.copy(
                 playerOpen = false,
+                playingDetail = null,
                 playInfo = null,
                 drawerMode = null,
                 fallbackNotice = null,
